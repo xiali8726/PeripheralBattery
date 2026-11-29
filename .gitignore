@@ -1,0 +1,7 @@
+build/
+dist/
+tools/
+*.exe
+*.bmp
+*.log
+*.user

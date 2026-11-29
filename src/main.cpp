@@ -1,0 +1,512 @@
+﻿#include <windows.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "hid.h"
+#include "icon.h"
+#include "providers.h"
+#include "service.h"
+
+namespace
+{
+constexpr wchar_t kWindowClass[] = L"PeripheralBatteryTrayWnd";
+constexpr wchar_t kMutexName[] = L"Local\\PeripheralBatteryTray_xiali8726";
+constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValue[] = L"PeripheralBattery";
+constexpr wchar_t kSettingsKey[] = L"Software\\PeripheralBattery";
+constexpr wchar_t kAutostartValue[] = L"Autostart";
+
+constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT_PTR kPollTimer = 1;
+constexpr UINT_PTR kDebounceTimer = 2;
+constexpr UINT_PTR kAddRetryTimer = 3;
+constexpr UINT kPollIntervalMs = 60 * 1000;
+
+constexpr UINT kMenuRefresh = 1001;
+constexpr UINT kMenuAutostart = 1002;
+constexpr UINT kMenuExit = 1003;
+
+HINSTANCE g_instance = nullptr;
+HWND g_window = nullptr;
+HICON g_icon = nullptr;
+NOTIFYICONDATAW g_tray = {};
+BatteryService g_service;
+std::vector<DeviceReading> g_devices;
+bool g_autostart = true;
+UINT g_taskbarCreated = 0;
+int g_addAttempts = 0;
+
+std::wstring ExecutablePath()
+{
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return path;
+}
+
+std::wstring FormatDevice(const DeviceReading& device, bool compact)
+{
+    std::wstring text = device.name;
+    text += compact ? L" " : L"    ";
+    if (device.online && device.percent >= 0)
+    {
+        text += std::to_wstring(device.percent);
+        text += L"%";
+        if (device.charging)
+        {
+            text += compact ? L"(充电)" : L"（充电中）";
+        }
+    }
+    else
+    {
+        text += L"离线";
+    }
+    return text;
+}
+
+void BuildTooltip()
+{
+    std::wstring tip;
+    for (size_t i = 0; i < g_devices.size() && i < 3; ++i)
+    {
+        if (!tip.empty())
+        {
+            tip += L"  |  ";
+        }
+        tip += FormatDevice(g_devices[i], true);
+    }
+    if (tip.empty())
+    {
+        tip = L"未检测到外设";
+    }
+    wcsncpy(g_tray.szTip, tip.c_str(), 127);
+    g_tray.szTip[127] = L'\0';
+}
+
+HMENU BuildTrayMenu()
+{
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+    {
+        return nullptr;
+    }
+
+    if (g_devices.empty())
+    {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"未检测到外设");
+    }
+    else
+    {
+        for (const auto& device : g_devices)
+        {
+            const std::wstring text = FormatDevice(device, false);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, text.c_str());
+        }
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuRefresh, L"立即刷新");
+    AppendMenuW(menu, MF_STRING | (g_autostart ? MF_CHECKED : MF_UNCHECKED), kMenuAutostart,
+                L"开机自启");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
+    return menu;
+}
+
+void RefreshTrayVisuals()
+{
+    HICON icon = CreateBatteryTrayIcon(g_devices);
+    if (icon)
+    {
+        if (g_icon)
+        {
+            DestroyIcon(g_icon);
+        }
+        g_icon = icon;
+    }
+    BuildTooltip();
+    g_tray.hIcon = g_icon;
+    g_tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
+}
+
+void AddTrayIcon()
+{
+    g_tray.cbSize = sizeof(g_tray);
+    g_tray.hWnd = g_window;
+    g_tray.uID = 1;
+    g_tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_tray.uCallbackMessage = kTrayMessage;
+
+    if (!g_icon)
+    {
+        g_icon = CreateBatteryTrayIcon(g_devices);
+    }
+    g_tray.hIcon = g_icon;
+    BuildTooltip();
+
+    if (Shell_NotifyIconW(NIM_ADD, &g_tray))
+    {
+        g_addAttempts = 0;
+        KillTimer(g_window, kAddRetryTimer);
+        return;
+    }
+
+    // Explorer 可能尚未就绪（例如刚登录）；稍后重试，最多 5 次。
+    if (g_addAttempts < 5)
+    {
+        ++g_addAttempts;
+        SetTimer(g_window, kAddRetryTimer, 2000, nullptr);
+    }
+}
+
+void ShowTrayMenu()
+{
+    HMENU menu = BuildTrayMenu();
+    if (!menu)
+    {
+        return;
+    }
+
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    ShowWindow(g_window, SW_SHOWNA);
+    SetForegroundWindow(g_window);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, 0,
+                   g_window, nullptr);
+    PostMessageW(g_window, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+bool LoadAutostartSetting()
+{
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) == ERROR_SUCCESS)
+    {
+        RegQueryValueExW(key, kAutostartValue, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size);
+        RegCloseKey(key);
+    }
+    return value != 0;
+}
+
+void ApplyAutostart(bool enabled)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) == ERROR_SUCCESS)
+    {
+        DWORD value = enabled ? 1 : 0;
+        RegSetValueExW(key, kAutostartValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+                       sizeof(value));
+        RegCloseKey(key);
+    }
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS)
+    {
+        return;
+    }
+    if (enabled)
+    {
+        const std::wstring command = L"\"" + ExecutablePath() + L"\"";
+        RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+                       static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    }
+    else
+    {
+        RegDeleteValueW(key, kRunValue);
+    }
+    RegCloseKey(key);
+}
+
+void MergeReadings(std::vector<DeviceReading>&& incoming)
+{
+    for (auto& device : g_devices)
+    {
+        const auto found =
+            std::find_if(incoming.begin(), incoming.end(), [&device](const DeviceReading& item) {
+                return item.id == device.id;
+            });
+        if (found != incoming.end())
+        {
+            device = *found;
+        }
+        else
+        {
+            device.online = false;
+            device.percent = -1;
+            device.charging = false;
+        }
+    }
+
+    for (auto& device : incoming)
+    {
+        const auto exists =
+            std::find_if(g_devices.begin(), g_devices.end(), [&device](const DeviceReading& item) {
+                return item.id == device.id;
+            });
+        if (exists == g_devices.end())
+        {
+            g_devices.push_back(device);
+        }
+    }
+}
+
+void WriteStdout(const std::wstring& line)
+{
+    const int size = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    std::string utf8(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), utf8.data(), size,
+                        nullptr, nullptr);
+    utf8 += "\r\n";
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), utf8.data(), static_cast<DWORD>(utf8.size()), &written,
+              nullptr);
+}
+
+int RunProbe()
+{
+    SetConsoleOutputCP(CP_UTF8);
+    const auto devices = ReadAllDevices();
+    if (devices.empty())
+    {
+        WriteStdout(L"未检测到外设");
+        return 1;
+    }
+    for (const auto& device : devices)
+    {
+        WriteStdout(FormatDevice(device, false));
+    }
+    return 0;
+}
+
+int RunDump()
+{
+    SetConsoleOutputCP(CP_UTF8);
+    const auto interfaces = EnumerateHidInterfaces();
+    WriteStdout(L"interfaces=" + std::to_wstring(interfaces.size()));
+    for (const auto& iface : interfaces)
+    {
+        wchar_t line[512];
+        swprintf(line, 512, L"vid=%04X pid=%04X mi=%d up=%04X u=%04X in=%d out=%d f=%d",
+                 iface.vid, iface.pid, iface.interfaceNumber, iface.usagePage, iface.usage,
+                 iface.inputLen, iface.outputLen, iface.featureLen);
+        WriteStdout(line);
+    }
+    return 0;
+}
+
+int RunMenuDump()
+{
+    SetConsoleOutputCP(CP_UTF8);
+    g_devices = ReadAllDevices();
+    HMENU menu = BuildTrayMenu();
+    if (!menu)
+    {
+        return 1;
+    }
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i)
+    {
+        wchar_t text[256] = {};
+        GetMenuStringW(menu, i, text, 256, MF_BYPOSITION);
+        WriteStdout(text);
+    }
+    DestroyMenu(menu);
+    return 0;
+}
+
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == g_taskbarCreated && g_taskbarCreated != 0)
+    {
+        AddTrayIcon();
+        RefreshTrayVisuals();
+        return 0;
+    }
+
+    switch (message)
+    {
+    case kTrayMessage:
+        switch (LOWORD(lParam))
+        {
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU:
+            ShowTrayMenu();
+            break;
+        case WM_LBUTTONDBLCLK:
+            g_service.Refresh();
+            break;
+        default:
+            break;
+        }
+        return 0;
+
+    case WM_APP_READINGS:
+    {
+        std::unique_ptr<std::vector<DeviceReading>> incoming(
+            reinterpret_cast<std::vector<DeviceReading>*>(lParam));
+        if (incoming)
+        {
+            MergeReadings(std::move(*incoming));
+            RefreshTrayVisuals();
+        }
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wParam == kPollTimer)
+        {
+            g_service.Refresh();
+        }
+        else if (wParam == kDebounceTimer)
+        {
+            KillTimer(window, kDebounceTimer);
+            g_service.Refresh();
+        }
+        else if (wParam == kAddRetryTimer)
+        {
+            KillTimer(window, kAddRetryTimer);
+            AddTrayIcon();
+        }
+        return 0;
+
+    case WM_DEVICECHANGE:
+        SetTimer(window, kDebounceTimer, 800, nullptr);
+        return 0;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam))
+        {
+        case kMenuRefresh:
+            g_service.Refresh();
+            break;
+        case kMenuAutostart:
+            g_autostart = !g_autostart;
+            ApplyAutostart(g_autostart);
+            break;
+        case kMenuExit:
+            DestroyWindow(window);
+            break;
+        default:
+            break;
+        }
+        return 0;
+
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(window, kPollTimer);
+        KillTimer(window, kDebounceTimer);
+        KillTimer(window, kAddRetryTimer);
+        g_service.Stop();
+        Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        if (g_icon)
+        {
+            DestroyIcon(g_icon);
+            g_icon = nullptr;
+        }
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+{
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv)
+    {
+        if (argc >= 2 && wcscmp(argv[1], L"--dump") == 0)
+        {
+            const int code = RunDump();
+            LocalFree(argv);
+            return code;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--probe") == 0)
+        {
+            const int code = RunProbe();
+            LocalFree(argv);
+            return code;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--menu-dump") == 0)
+        {
+            const int code = RunMenuDump();
+            LocalFree(argv);
+            return code;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--preview") == 0)
+        {
+            const auto devices = ReadAllDevices();
+            const bool ok = SaveIconPreview(argv[2], devices);
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        LocalFree(argv);
+    }
+
+    SetProcessDPIAware();
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        return 0;
+    }
+
+    g_instance = instance;
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW windowClass = {};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = WindowProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = kWindowClass;
+    if (!RegisterClassExW(&windowClass))
+    {
+        return 1;
+    }
+
+    g_window = CreateWindowExW(WS_EX_TOOLWINDOW, kWindowClass, L"PeripheralBattery", WS_POPUP, 0, 0,
+                               0, 0, nullptr, nullptr, instance, nullptr);
+    if (!g_window)
+    {
+        return 1;
+    }
+
+    g_autostart = LoadAutostartSetting();
+    ApplyAutostart(g_autostart);
+
+    AddTrayIcon();
+    g_service.Start(g_window);
+    g_service.Refresh();
+    SetTimer(g_window, kPollTimer, kPollIntervalMs, nullptr);
+
+    MSG message = {};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    CloseHandle(mutex);
+    return static_cast<int>(message.wParam);
+}
+
+
