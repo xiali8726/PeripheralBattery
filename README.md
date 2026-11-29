@@ -4,6 +4,10 @@ Windows 任务栏托盘小工具：显示 **罗技 G304 X LIGHTSPEED** 鼠标与
 
 ![托盘菜单](docs/menu.png)
 
+## 下载
+
+到 [Releases](https://github.com/xiali8726/PeripheralBattery/releases) 下载 `PeripheralBattery.exe`（单文件，免安装运行库），或按下方[构建](#构建)自行编译。
+
 ## 实测结果
 
 | 设备 | 接收器 | 协议 | 实测读数 |
@@ -174,8 +178,13 @@ PeripheralBattery/
 │  ├─ service.cpp     # 单后台轮询线程
 │  └─ icon.cpp        # 电量条图标绘制
 ├─ docs/menu.png
-├─ dist/PeripheralBattery.exe
 ├─ build.ps1
 ├─ install.ps1
+├─ LICENSE
+├─ CONTRIBUTING.md
 └─ README.md
 ```
+
+## 许可证
+
+[MIT](LICENSE) © 2026 xiali8726
