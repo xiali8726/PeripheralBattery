@@ -58,8 +58,16 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
     text += compact ? L" " : L"    ";
     if (device.percent >= 0)
     {
+        if (device.approximate)
+        {
+            text += compact ? L"≈" : L"";
+        }
         text += std::to_wstring(device.percent);
         text += L"%";
+        if (device.approximate && !compact)
+        {
+            text += L"（四档估算）";
+        }
         if (device.online)
         {
             if (device.charging)
@@ -73,6 +81,10 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
             text += compact ? L"(休眠)" : L"（休眠，上次读数）";
         }
     }
+    else if (device.online)
+    {
+        text += L"电量未知";
+    }
     else
     {
         text += L"离线";
@@ -82,19 +94,32 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
 
 void BuildTooltip()
 {
+    const std::vector<DeviceReading> shown = SelectTrayDevices(g_devices);
     std::wstring tip;
-    for (size_t i = 0; i < g_devices.size() && i < 3; ++i)
+    for (const auto& device : shown)
     {
         if (!tip.empty())
         {
             tip += L"  |  ";
         }
-        tip += FormatDevice(g_devices[i], true);
+        tip += FormatDevice(device, true);
     }
     if (tip.empty())
     {
         tip = L"未检测到外设";
     }
+
+    // 图标只画最低 3 台；还有更多设备时在提示里说明，避免误以为只有这些。
+    const size_t hidden = g_devices.size() > shown.size() ? g_devices.size() - shown.size() : 0;
+    if (hidden > 0)
+    {
+        const std::wstring suffix = L"  |  另 " + std::to_wstring(hidden) + L" 台";
+        if (tip.size() + suffix.size() < 120)
+        {
+            tip += suffix;
+        }
+    }
+
     wcsncpy(g_tray.szTip, tip.c_str(), 127);
     g_tray.szTip[127] = L'\0';
 }
@@ -113,7 +138,13 @@ HMENU BuildTrayMenu()
     }
     else
     {
-        for (const auto& device : g_devices)
+        if (g_devices.size() > 3)
+        {
+            const std::wstring header = L"共 " + std::to_wstring(g_devices.size()) +
+                                        L" 台设备（图标只显示电量最低的 3 台）";
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.c_str());
+        }
+        for (const auto& device : SortDevicesByBattery(g_devices))
         {
             const std::wstring text = FormatDevice(device, false);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, text.c_str());
@@ -324,6 +355,15 @@ void MergeReadings(std::vector<DeviceReading>&& incoming)
             g_devices.push_back(device);
         }
     }
+
+    // 拔走 / 换掉的设备在列表里待久了会越积越多（尤其多个接收器槽位），
+    // 一小时（60 轮）都没再出现就彻底移除；休眠设备在 15 轮后已经回落为离线。
+    constexpr int kForgetMissingPolls = 60;
+    g_devices.erase(std::remove_if(g_devices.begin(), g_devices.end(),
+                                   [](const DeviceReading& device) {
+                                       return device.missingPolls > kForgetMissingPolls;
+                                   }),
+                    g_devices.end());
 }
 
 void WriteStdout(const std::wstring& line)
@@ -385,7 +425,7 @@ int RunDevices()
     for (const auto& device : devices)
     {
         wchar_t line[512];
-        swprintf(line, 512, L"id=%-20ls pct=%3d online=%d charging=%d name=%ls", device.id.c_str(),
+        swprintf(line, 512, L"id=%-34ls pct=%3d online=%d charging=%d name=%ls", device.id.c_str(),
                  device.percent, device.online ? 1 : 0, device.charging ? 1 : 0, device.name.c_str());
         WriteStdout(line);
     }

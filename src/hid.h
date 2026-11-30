@@ -21,8 +21,12 @@ struct HidInterfaceInfo
 
 std::vector<HidInterfaceInfo> EnumerateHidInterfaces();
 
-// 以读+写方式打开接口（overlapped I/O）。失败返回 INVALID_HANDLE_VALUE。
-HANDLE OpenHidInterface(const std::wstring& path);
+// 打开接口（overlapped I/O）。只读设备可传 writeAccess=false。
+// 失败返回 INVALID_HANDLE_VALUE。
+HANDLE OpenHidInterface(const std::wstring& path, bool writeAccess = true);
+
+// 读取接口的产品名（HidD_GetProductString）。失败返回空串。
+std::wstring HidProductString(const std::wstring& path);
 
 bool HidWrite(HANDLE hid, const void* data, int len, int timeoutMs = 300);
 bool HidRead(HANDLE hid, void* data, int len, int timeoutMs, int* bytesRead = nullptr);

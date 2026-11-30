@@ -9,6 +9,7 @@ struct DeviceReading
     int percent = -1;   // -1 表示未知
     bool charging = false;
     bool online = false;
+    bool approximate = false; // 电量来自四档档位（XInput），不是精确百分比
     int missingPolls = 0; // 连续多少轮没读到（0 表示本轮在线）
 };
 

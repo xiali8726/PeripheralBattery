@@ -9,7 +9,7 @@
 
 constexpr UINT WM_APP_READINGS = WM_APP + 2;
 
-// 单后台线程轮询：UI 线程只负责画图标，HID 读写（最长约 1s）不会卡住消息循环。
+// 单后台线程轮询：UI 线程只负责画图标，HID 读写（有手柄时最长约 7s）不会卡住消息循环。
 class BatteryService
 {
 public:

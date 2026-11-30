@@ -21,7 +21,7 @@ constexpr uint32_t kTrack = 0x662E2E2E;
 
 
 
-constexpr int kMaxRings = 3;
+constexpr int kMaxIconDevices = 3;
 constexpr int kSuperSample = 4; // 4x 超采样后盒式降采样，得到抗锯齿
 
 struct Image
@@ -115,12 +115,12 @@ RingSpec RingGeometry(int count, int index)
 {
     if (count >= 3)
     {
-        static const RingSpec kThree[kMaxRings] = {
+        static const RingSpec kThree[kMaxIconDevices] = {
             {7.7f, 5.5f},
             {4.9f, 3.1f},
             {2.5f, 0.7f},
         };
-        return kThree[std::clamp(index, 0, kMaxRings - 1)];
+        return kThree[std::clamp(index, 0, kMaxIconDevices - 1)];
     }
     if (count == 2)
     {
@@ -274,7 +274,7 @@ Image RenderBars(int size, const std::vector<DeviceReading>& devices)
     Image big(size * kSuperSample, size * kSuperSample);
     const float scale = static_cast<float>(size * kSuperSample) / 16.0f;
 
-    const int count = std::min<int>(static_cast<int>(devices.size()), kMaxRings);
+    const int count = std::min<int>(static_cast<int>(devices.size()), kMaxIconDevices);
     if (count <= 0)
     {
         return Downsample(big, size, kSuperSample);
@@ -313,7 +313,7 @@ Image Render(int size, const std::vector<DeviceReading>& devices, TrayIconStyle 
     const float scale = static_cast<float>(size * kSuperSample) / 16.0f;
     const float center = static_cast<float>(size * kSuperSample) / 2.0f;
 
-    const int count = std::min<int>(static_cast<int>(devices.size()), kMaxRings);
+    const int count = std::min<int>(static_cast<int>(devices.size()), kMaxIconDevices);
     for (int index = 0; index < count; ++index)
     {
         const DeviceReading& device = devices[index];
@@ -368,6 +368,36 @@ HICON MakeIcon(const Image& image)
 }
 } // namespace
 
+std::vector<DeviceReading> SortDevicesByBattery(const std::vector<DeviceReading>& devices)
+{
+    std::vector<DeviceReading> sorted = devices;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const DeviceReading& a, const DeviceReading& b) {
+                         const bool aKnown = a.percent >= 0;
+                         const bool bKnown = b.percent >= 0;
+                         if (aKnown != bKnown)
+                         {
+                             return aKnown; // 未知电量排最后
+                         }
+                         if (aKnown && a.percent != b.percent)
+                         {
+                             return a.percent < b.percent;
+                         }
+                         return a.name < b.name;
+                     });
+    return sorted;
+}
+
+std::vector<DeviceReading> SelectTrayDevices(const std::vector<DeviceReading>& devices)
+{
+    std::vector<DeviceReading> sorted = SortDevicesByBattery(devices);
+    if (sorted.size() > kMaxIconDevices)
+    {
+        sorted.resize(kMaxIconDevices);
+    }
+    return sorted;
+}
+
 HICON CreateBatteryTrayIcon(const std::vector<DeviceReading>& devices, TrayIconStyle style)
 {
     int size = GetSystemMetrics(SM_CXSMICON);
@@ -375,14 +405,14 @@ HICON CreateBatteryTrayIcon(const std::vector<DeviceReading>& devices, TrayIconS
     {
         size = 16;
     }
-    return MakeIcon(Render(size, devices, style));
+    return MakeIcon(Render(size, SelectTrayDevices(devices), style));
 }
 
 bool SaveIconPreview(const std::wstring& path, const std::vector<DeviceReading>& devices,
                      TrayIconStyle style)
 {
     constexpr int kSize = 64;
-    const Image image = Render(kSize, devices, style);
+    const Image image = Render(kSize, SelectTrayDevices(devices), style);
 
     const int stride = ((kSize * 3 + 3) / 4) * 4;
     BITMAPFILEHEADER fileHeader = {};

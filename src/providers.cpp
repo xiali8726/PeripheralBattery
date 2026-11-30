@@ -1,5 +1,6 @@
 #include "providers.h"
 #include "hid.h"
+#include "wgi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -293,6 +294,27 @@ void ReadLogitech(std::vector<DeviceReading>& out)
         }
     }
 
+    // HID++ 设备的槽位号（device index）是 1..6：一个接收器可以同时带多台设备
+    // （鼠标 + 键盘 + 小键盘）。旧实现只记一个槽位，因此一个接收器只能显示一台。
+    constexpr uint8_t kMaxLogiDevices = 6;
+
+    struct SlotCache
+    {
+        std::wstring name;
+        int trustedPercent = -1; // 最近一次通过校验的电量
+        int pendingPercent = -1; // 存疑的大幅跳变，等下一轮复现才采信
+        int misses = 0;          // 连续多少轮没探测到（休眠 / 已移除）
+    };
+
+    struct ReceiverCache
+    {
+        std::map<uint8_t, SlotCache> slots;
+        int pollsSinceScan = 0; // 距离上次扫描新槽位过了几轮
+        int emptyScans = 0;     // 连续扫描无果的次数
+    };
+
+    static std::map<std::wstring, ReceiverCache> s_cache;
+
     for (const auto& entry : receivers)
     {
         const uint16_t pid = static_cast<uint16_t>(entry.first >> 8);
@@ -311,24 +333,12 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             continue;
         }
 
-        // 每轮都重新扫描 3 个槽位代价很高：设备休眠时每次查询都要等到超时。
-        // 缓存"上次成功的槽位 + 设备名"，之后只探这一个；没有设备的接收器
-        // 也缓存下来，每 3 轮才重新扫一次。
-        struct ReceiverCache
-        {
-            uint8_t slot = 0;       // 0 表示还没成功过
-            std::wstring name;
-            int emptyScans = 0;     // 连续扫描无果的次数
-            int trustedPercent = -1; // 最近一次通过校验的电量
-            int pendingPercent = -1; // 存疑的大幅跳变，等下一轮复现才采信
-        };
-        static std::map<std::wstring, ReceiverCache> s_cache;
         ReceiverCache& cache = s_cache[paths.writer];
 
-        const auto appendReading = [&](uint8_t device, const std::wstring& name, int percent,
+        const auto appendReading = [&](uint8_t slot, const std::wstring& name, int percent,
                                        bool charging) {
             DeviceReading reading;
-            reading.id = L"logi:" + std::to_wstring(pid) + L":" + std::to_wstring(device);
+            reading.id = L"logi:" + std::to_wstring(pid) + L":" + std::to_wstring(slot);
             reading.name = name.empty() ? L"罗技无线设备" : name;
             reading.percent = percent;
             reading.charging = charging;
@@ -338,98 +348,112 @@ void ReadLogitech(std::vector<DeviceReading>& out)
 
         // 决定本轮读数是否可信。电量在 60 秒内不可能突变 20% 以上，
         // 超过就当作唤醒瞬间的坏值：先不更新，等下一轮复现再采信。
-        const auto acceptReading = [&cache](int value, int& accepted) {
-            if (cache.trustedPercent < 0)
+        const auto acceptReading = [](SlotCache& slot, int value, int& accepted) {
+            if (slot.trustedPercent < 0)
             {
-                cache.trustedPercent = value;
+                slot.trustedPercent = value;
                 accepted = value;
                 return true;
             }
-            if (std::abs(value - cache.trustedPercent) <= 20)
+            if (std::abs(value - slot.trustedPercent) <= 20)
             {
-                cache.trustedPercent = value;
-                cache.pendingPercent = -1;
+                slot.trustedPercent = value;
+                slot.pendingPercent = -1;
                 accepted = value;
                 return true;
             }
-            if (cache.pendingPercent >= 0 && std::abs(value - cache.pendingPercent) <= 3)
+            if (slot.pendingPercent >= 0 && std::abs(value - slot.pendingPercent) <= 3)
             {
-                cache.trustedPercent = value;
-                cache.pendingPercent = -1;
+                slot.trustedPercent = value;
+                slot.pendingPercent = -1;
                 accepted = value;
                 return true;
             }
-            cache.pendingPercent = value;
+            slot.pendingPercent = value;
             return false;
         };
 
-        int percent = -1;
-        bool charging = false;
-        int accepted = -1;
+        // 读取单个已知槽位；成功才写进结果。设备名查询兼作"设备在不在"的探测：
+        // 休眠时查不到名字，这一步会挡住唤醒瞬间返回的无效电量。
+        const auto readSlot = [&](uint8_t slot, SlotCache& state) {
+            state.name = QueryDeviceName(writer, reader, slot);
+            if (state.name.empty())
+            {
+                ++state.misses;
+                return false;
+            }
+            state.misses = 0;
 
-        if (cache.slot != 0)
+            int percent = -1;
+            bool charging = false;
+            int accepted = -1;
+            if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
+                !acceptReading(state, percent, accepted))
+            {
+                return false;
+            }
+            appendReading(slot, state.name, accepted, charging);
+            return true;
+        };
+
+        // 已发现的槽位每轮都读。长期探不到（超过 30 轮 ≈ 半小时）才丢掉槽位缓存，
+        // 避免设备已拔走时每轮都白等超时。
+        for (auto it = cache.slots.begin(); it != cache.slots.end();)
         {
-            // 已知槽位：仍然先查设备名。设备休眠时名字查不到，
-            // 这一步会挡住唤醒瞬间返回的无效电量（实测出现过 57% 这种假值）。
-            cache.name = QueryDeviceName(writer, reader, cache.slot);
-            if (cache.name.empty())
+            readSlot(it->first, it->second);
+            if (it->second.misses > 30)
             {
-                CloseHandle(writer);
-                CloseHandle(reader);
-                continue; // 设备在睡：本轮无数据，上层沿用上次的有效读数
+                it = cache.slots.erase(it);
             }
-
-            if (ReadLogiBattery(writer, reader, cache.slot, percent, charging) &&
-                acceptReading(percent, accepted))
+            else
             {
-                appendReading(cache.slot, cache.name, accepted, charging);
+                ++it;
             }
-            CloseHandle(writer);
-            CloseHandle(reader);
-            continue;
         }
 
-        // 还没成功过：偶尔才全量扫描，避免空接收器每轮都拖慢刷新
-        if (cache.emptyScans >= 3)
+        // 新槽位：有设备时每 3 轮扫一次；空接收器扫描最贵（每个空槽位都要等满
+        // 超时），连续 3 次全空后降到每 9 轮一次。
+        const bool hasRoom = cache.slots.size() < kMaxLogiDevices;
+        const int scanInterval =
+            cache.slots.empty() ? (cache.emptyScans >= 3 ? 9 : 1) : 3;
+        if (hasRoom && ++cache.pollsSinceScan >= scanInterval)
         {
-            CloseHandle(writer);
-            CloseHandle(reader);
-            cache.emptyScans = 2; // 保持"每 3 轮扫一次"的节奏
-            continue;
-        }
-
-        bool found = false;
-        for (uint8_t device = 1; device <= 3 && !found; ++device)
-        {
-            // 设备名查询兼作"槽位上有没有设备"的探测：没有响应就跳过，
-            // 不再对空槽位逐个尝试电量 Feature（每个都要等满超时）。
-            cache.name = QueryDeviceName(writer, reader, device);
-            if (cache.name.empty())
+            cache.pollsSinceScan = 0;
+            bool foundNew = false;
+            for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
             {
-                continue;
+                if (cache.slots.count(slot) != 0)
+                {
+                    continue;
+                }
+                std::wstring name = QueryDeviceName(writer, reader, slot);
+                if (name.empty())
+                {
+                    continue;
+                }
+                int percent = -1;
+                bool charging = false;
+                int accepted = -1;
+                SlotCache fresh;
+                if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
+                    !acceptReading(fresh, percent, accepted))
+                {
+                    continue;
+                }
+                fresh.name = name;
+                cache.slots.emplace(slot, std::move(fresh));
+                appendReading(slot, name, accepted, charging);
+                foundNew = true;
             }
 
-            if (!ReadLogiBattery(writer, reader, device, percent, charging))
+            if (foundNew)
             {
-                cache.name.clear();
-                continue;
+                cache.emptyScans = 0;
             }
-
-            if (!acceptReading(percent, accepted))
+            else
             {
-                cache.name.clear();
-                continue;
+                ++cache.emptyScans;
             }
-
-            cache.slot = device;
-            cache.emptyScans = 0;
-            appendReading(device, cache.name, accepted, charging);
-            found = true;
-        }
-
-        if (!found)
-        {
-            ++cache.emptyScans;
         }
 
         CloseHandle(writer);
@@ -554,6 +578,626 @@ void ReadAtk(std::vector<DeviceReading>& out)
         }
     }
 }
+// ---------------------------------------------------------------- GameSir（Nexus / Connect 家族）
+
+constexpr uint16_t kGameSirVid = 0x3537;
+// GameSir Connect 使用的第二个 HID collection：usage page 0xFFF0 / usage 0x0040。
+// 手柄平时不发状态帧；在它上面发一条只读的「读取当前配置档」请求
+// （report 0x0F，命令 0x0B）后，手柄才回 input report 0x12，
+// 第 35 字节为充电状态（1=充电），第 36 字节为电量百分比。
+constexpr uint16_t kGameSirUsagePage = 0xFFF0;
+constexpr uint16_t kGameSirUsage = 0x0040;
+constexpr uint8_t kGameSirRequestReportId = 0x0F;
+constexpr uint8_t kGameSirReadProfileCommand = 0x0B;
+constexpr uint8_t kGameSirStateReportId = 0x12;
+constexpr int kGameSirChargeByte = 35;
+constexpr int kGameSirLevelByte = 36;
+
+struct GameSirModel
+{
+    uint16_t pid;
+    const wchar_t* name;
+};
+
+// PID → 型号名（来自 GameSir Connect 的型号表）。同一台手柄的「有线」与「接收器」
+// 是两个不同的 PID，但显示名相同，所以可以按名字合并成一条。
+const GameSirModel kGameSirModels[] = {
+    {0x100B, L"GameSir Cyclone 2"},          {0x0575, L"GameSir Cyclone 2"},
+    {0x10B7, L"GameSir G7 Pro 8K"},          {0x10B9, L"GameSir G7 Pro 8K"},
+    {0x10CB, L"GameSir G7 Pro 8K"},          {0x10CC, L"GameSir G7 Pro 8K"},
+    {0x10CD, L"GameSir G7 Pro 8K"},          {0x10CE, L"GameSir G7 Pro 8K"},
+    {0x10C5, L"GameSir G7 Pro 8K Aimlabs"},  {0x10C6, L"GameSir G7 Pro 8K Aimlabs"},
+    {0x10C7, L"GameSir G7 Pro 8K Nioh 3"},   {0x10C8, L"GameSir G7 Pro 8K Nioh 3"},
+    {0x10C9, L"GameSir G7 Pro 8K NBA 2K"},   {0x10CA, L"GameSir G7 Pro 8K NBA 2K"},
+    {0x10FD, L"GameSir G7 Pro 8K 金苹果"},   {0x10FE, L"GameSir G7 Pro 8K 金苹果"},
+};
+
+std::wstring GameSirDisplayName(uint16_t pid, const std::wstring& product)
+{
+    for (const auto& model : kGameSirModels)
+    {
+        if (model.pid == pid)
+        {
+            return model.name;
+        }
+    }
+    if (!product.empty())
+    {
+        return product;
+    }
+    return L"GameSir 手柄";
+}
+
+bool ReadGameSirBattery(const HidInterfaceInfo& iface, int& percent, bool& charging)
+{
+    if (iface.outputLen < 3 || iface.inputLen <= kGameSirLevelByte)
+    {
+        return false;
+    }
+
+    HANDLE hid = OpenHidInterface(iface.path);
+    if (hid == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> request(static_cast<size_t>(iface.outputLen), 0);
+    request[0] = kGameSirRequestReportId;
+    request[1] = kGameSirReadProfileCommand;
+
+    bool ok = false;
+    HidDrain(hid, iface.inputLen);
+    if (HidWrite(hid, request.data(), static_cast<int>(request.size()), 250))
+    {
+        const ULONGLONG deadline = GetTickCount64() + 1500;
+        while (GetTickCount64() < deadline)
+        {
+            std::vector<uint8_t> response(static_cast<size_t>(iface.inputLen), 0);
+            int bytes = 0;
+            if (!HidRead(hid, response.data(), static_cast<int>(response.size()), 80, &bytes))
+            {
+                continue;
+            }
+            if (bytes <= kGameSirLevelByte || response[0] != kGameSirStateReportId)
+            {
+                continue;
+            }
+
+            const int level = response[kGameSirLevelByte];
+            const int charge = response[kGameSirChargeByte];
+            if (level < 0 || level > 100)
+            {
+                continue;
+            }
+            // 充电座身份会先回一帧全零状态，跳过它等真实帧。
+            if (level == 0 && charge == 0)
+            {
+                continue;
+            }
+
+            percent = level;
+            charging = (charge == 1);
+            ok = true;
+            break;
+        }
+    }
+
+    CloseHandle(hid);
+    return ok;
+}
+
+void ReadGameSir(std::vector<DeviceReading>& out)
+{
+    const auto interfaces = EnumerateHidInterfaces();
+    std::vector<std::wstring> seen;
+
+    for (const auto& iface : interfaces)
+    {
+        if (iface.vid != kGameSirVid || iface.usagePage != kGameSirUsagePage ||
+            iface.usage != kGameSirUsage)
+        {
+            continue;
+        }
+
+        int percent = -1;
+        bool charging = false;
+        if (!ReadGameSirBattery(iface, percent, charging))
+        {
+            continue;
+        }
+
+        const std::wstring name = GameSirDisplayName(iface.pid, HidProductString(iface.path));
+        if (std::find(seen.begin(), seen.end(), name) != seen.end())
+        {
+            continue; // 同一台手柄同时以有线 / 接收器身份出现：只保留一条
+        }
+        seen.push_back(name);
+
+        DeviceReading reading;
+        reading.id = L"gamesir:" + name;
+        reading.name = name;
+        reading.percent = percent;
+        reading.charging = charging;
+        reading.online = true;
+        out.push_back(std::move(reading));
+    }
+}
+
+// ---------------------------------------------------------------- Windows.Gaming.Input（Xbox 协议 / Nexus 系列）
+
+// Windows.Gaming.Input 能给出精确百分比 + 充电状态的型号（含只走 Xbox 协议、
+// 没有厂商 HID 状态通道的 GameSir Nexus 系列）。有线手柄没有可信电量，跳过。
+void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSeen,
+                            bool steamSeen)
+{
+    WgiDevice readings[8] = {};
+    const int count = WgiReadBatteries(readings, 8);
+    if (count <= 0)
+    {
+        return;
+    }
+
+    std::map<std::wstring, int> sequence; // 同型号多台时用序号区分 id
+    for (int index = 0; index < count; ++index)
+    {
+        const WgiDevice& device = readings[index];
+        // 厂商 HID 已经精读过的 GameSir（G7 Pro / Cyclone 2）不重复显示。
+        if (gameSirExactSeen && device.vendorId == kGameSirVid)
+        {
+            continue;
+        }
+        // Steam 手柄由 Steam 协议单独读取，避免同一台出现两条。
+        if (steamSeen && (device.vendorId == 0x28DE ||
+                          std::wstring(device.name).find(L"Steam") != std::wstring::npos))
+        {
+            continue;
+        }
+        if (device.percent < 0)
+        {
+            continue;
+        }
+
+        const std::wstring baseId = L"wgi:" + std::to_wstring(device.vendorId) + L":" +
+                                    std::to_wstring(device.productId);
+        const int sequenceIndex = sequence[baseId]++;
+
+        DeviceReading reading;
+        reading.id = baseId + L":" + std::to_wstring(sequenceIndex);
+        reading.name = device.name[0] ? device.name : L"游戏手柄";
+        reading.percent = device.percent;
+        reading.charging = device.charging != 0;
+        reading.online = true;
+        out.push_back(std::move(reading));
+    }
+}
+
+// ---------------------------------------------------------------- Steam Controller
+
+constexpr uint16_t kValveVid = 0x28DE;
+constexpr uint16_t kSteamWiredPid = 0x1302;
+
+struct SteamTarget
+{
+    std::wstring path;
+    std::wstring id;
+    int inputLen = 65;
+    bool legacy = false; // 2015 款：0x1102 有线 / 0x1142 接收器
+    bool wired = false;
+};
+
+bool IsSteamPuck(uint16_t pid)
+{
+    return pid == 0x1304 || pid == 0x1305;
+}
+
+// 从 HID 设备路径里取 USB 端口实例段（...&mi_02#7&38fcd40&0&0000#...），
+// 用作稳定 id；同一台设备重插到同一端口时不变。
+std::wstring UsbInstanceKey(const std::wstring& path)
+{
+    const size_t first = path.find(L'#');
+    if (first == std::wstring::npos)
+    {
+        return path;
+    }
+    const size_t second = path.find(L'#', first + 1);
+    if (second == std::wstring::npos)
+    {
+        return path;
+    }
+    const size_t third = path.find(L'#', second + 1);
+    return path.substr(second + 1,
+                       (third == std::wstring::npos ? path.size() : third) - second - 1);
+}
+
+std::vector<SteamTarget> FindSteamTargets(const std::vector<HidInterfaceInfo>& interfaces)
+{
+    std::vector<SteamTarget> targets;
+
+    // 2025 款有线身份：只认 ff00:0001 这个 vendor collection。
+    for (const auto& iface : interfaces)
+    {
+        if (iface.vid == kValveVid && iface.pid == kSteamWiredPid &&
+            iface.usagePage == 0xFF00 && iface.usage == 0x0001)
+        {
+            targets.push_back(
+                {iface.path,
+                 L"steam:wired:" + std::to_wstring(iface.pid) + L":" + UsbInstanceKey(iface.path),
+                 iface.inputLen, false, true});
+        }
+    }
+
+    // 2025 款接收器：每个手柄占一个接口（2..5），同一接口上可能有多个 collection。
+    // 选择顺序与 SDL 一致：ff00:0001 → 任意 vendor page → gamepad 0001:0005。
+    std::map<std::pair<uint16_t, int>, std::vector<HidInterfaceInfo>> slots;
+    for (const auto& iface : interfaces)
+    {
+        if (iface.vid == kValveVid && IsSteamPuck(iface.pid) && iface.interfaceNumber >= 2 &&
+            iface.interfaceNumber <= 5)
+        {
+            slots[{iface.pid, iface.interfaceNumber}].push_back(iface);
+        }
+    }
+    for (const auto& entry : slots)
+    {
+        const HidInterfaceInfo* pick = nullptr;
+        for (const auto& iface : entry.second)
+        {
+            if (iface.usagePage == 0xFF00 && iface.usage == 0x0001)
+            {
+                pick = &iface;
+                break;
+            }
+        }
+        if (!pick)
+        {
+            for (const auto& iface : entry.second)
+            {
+                if (iface.usagePage >= 0xFF00)
+                {
+                    pick = &iface;
+                    break;
+                }
+            }
+        }
+        if (!pick)
+        {
+            for (const auto& iface : entry.second)
+            {
+                if (iface.usagePage == 0x0001 && iface.usage == 0x0005)
+                {
+                    pick = &iface;
+                    break;
+                }
+            }
+        }
+        if (!pick)
+        {
+            continue;
+        }
+        targets.push_back({pick->path,
+                           L"steam:puck:" + std::to_wstring(entry.first.first) + L":" +
+                               std::to_wstring(entry.first.second) + L":" +
+                               UsbInstanceKey(pick->path),
+                           pick->inputLen, false, false});
+    }
+
+    // 2015 款：只被动监听 64 字节的 01 00 <类型> 报文，绝不写入。
+    // 同一台设备可能暴露多个 vendor collection，选 input 报告最长的那一个。
+    std::map<uint16_t, const HidInterfaceInfo*> legacy;
+    for (const auto& iface : interfaces)
+    {
+        if (iface.vid != kValveVid || (iface.pid != 0x1102 && iface.pid != 0x1142) ||
+            iface.usagePage < 0xFF00 || iface.inputLen < 15)
+        {
+            continue;
+        }
+        const auto it = legacy.find(iface.pid);
+        if (it == legacy.end() || iface.inputLen > it->second->inputLen)
+        {
+            legacy[iface.pid] = &iface;
+        }
+    }
+    for (const auto& entry : legacy)
+    {
+        targets.push_back({entry.second->path,
+                           L"steam:legacy:" + std::to_wstring(entry.first) + L":" +
+                               UsbInstanceKey(entry.second->path),
+                           entry.second->inputLen, true, entry.first == 0x1102});
+    }
+
+    return targets;
+}
+
+void ReadSteam(std::vector<DeviceReading>& out)
+{
+    const auto interfaces = EnumerateHidInterfaces();
+    const auto targets = FindSteamTargets(interfaces);
+    if (targets.empty())
+    {
+        return;
+    }
+
+    struct Cache
+    {
+        int percent = -1;
+        bool charging = false;
+        int misses = 0;
+        ULONGLONG lastSeen = 0;
+    };
+    static std::map<std::wstring, Cache> s_cache;
+
+    const ULONGLONG overallDeadline = GetTickCount64() + 7000;
+    std::vector<std::wstring> present;
+
+    for (const auto& target : targets)
+    {
+        present.push_back(target.id);
+        const auto cached = s_cache.find(target.id);
+        const bool known = cached != s_cache.end();
+
+        if (GetTickCount64() >= overallDeadline)
+        {
+            // 本轮预算用完：已见过的槽位沿用上次读数（灰色），下一轮再读。
+            if (known && cached->second.percent >= 0)
+            {
+                DeviceReading reading;
+                reading.id = target.id;
+                reading.name = target.legacy ? L"Steam Controller（2015）" : L"Steam Controller";
+                reading.percent = cached->second.percent;
+                reading.online = false;
+                out.push_back(std::move(reading));
+            }
+            continue;
+        }
+
+        // 最近还在的槽位多听一会儿等电池帧（0x43 约 2.5 秒一帧）；
+        // 很久没动静的槽位只快速探一下，避免四个空槽位吃掉整轮预算。
+        const ULONGLONG now = GetTickCount64();
+        const bool recentlySeen = known && cached->second.lastSeen != 0 &&
+                                  now - cached->second.lastSeen < 5 * 60 * 1000;
+        const bool alwaysListen = target.wired;
+        const ULONGLONG start = now;
+        ULONGLONG slotDeadline = start + ((recentlySeen || alwaysListen) ? 3000 : 500);
+        if (slotDeadline > overallDeadline)
+        {
+            slotDeadline = overallDeadline;
+        }
+
+        HANDLE hid = OpenHidInterface(target.path, false);
+        if (hid == INVALID_HANDLE_VALUE)
+        {
+            continue;
+        }
+
+        bool active = false;
+        bool disconnected = false;
+        bool haveBattery = false;
+        int percent = -1;
+        bool charging = false;
+        int reports = 0; // 防止病态情况下无限读取（正常约 266 Hz）
+
+        while (GetTickCount64() < slotDeadline)
+        {
+            if (++reports > 4096)
+            {
+                break;
+            }
+            std::vector<uint8_t> report(static_cast<size_t>(std::max(target.inputLen, 65)), 0);
+            int bytes = 0;
+            if (!HidRead(hid, report.data(), static_cast<int>(report.size()), 60, &bytes) ||
+                bytes < 2)
+            {
+                continue;
+            }
+            const uint8_t reportId = report[0];
+
+            if (target.legacy)
+            {
+                // 64 字节报文：01 00 <type> <长度> ...
+                // type 0x04 = 电池状态，偏移 12-13 为电压、14 为电量。
+                if (reportId != 0x01 || report[1] != 0x00)
+                {
+                    continue;
+                }
+                active = true;
+                if (report[2] == 0x04 && bytes >= 15)
+                {
+                    const int level = report[14];
+                    if (level <= 100)
+                    {
+                        percent = level;
+                        charging = false; // 2015 款电池帧不带充电状态
+                        haveBattery = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            switch (reportId)
+            {
+            case 0x43: // 电池状态：载荷第 0 字节充电状态、第 1 字节电量
+                if (bytes >= 15)
+                {
+                    const int state = report[1];
+                    const int level = report[2];
+                    if ((state == 1 || state == 2 || state == 4) && level <= 100)
+                    {
+                        percent = level;
+                        charging = (state == 2 || state == 4);
+                        haveBattery = true;
+                        active = true;
+                    }
+                }
+                break;
+            case 0x46: // 接收器无线状态
+            case 0x79:
+                if (bytes >= 2)
+                {
+                    if (report[1] == 1)
+                    {
+                        disconnected = true;
+                    }
+                    else if (report[1] == 2)
+                    {
+                        active = true;
+                    }
+                }
+                break;
+            case 0x42: // 手柄状态帧：只用来确认这个槽位上有手柄
+            case 0x45:
+            case 0x47:
+                active = true;
+                break;
+            default:
+                break;
+            }
+
+            if (disconnected || haveBattery)
+            {
+                break;
+            }
+            // 先看到状态帧、但还没等到电池帧：延长监听（0x43 约 2.5 秒一帧）。
+            if (active && !known)
+            {
+                slotDeadline = start + 3000;
+                if (slotDeadline > overallDeadline)
+                {
+                    slotDeadline = overallDeadline;
+                }
+            }
+        }
+        CloseHandle(hid);
+
+        if (disconnected)
+        {
+            s_cache.erase(target.id);
+            continue;
+        }
+
+        const std::wstring name = target.legacy ? L"Steam Controller（2015）" : L"Steam Controller";
+        if (haveBattery)
+        {
+            Cache& entry = s_cache[target.id];
+            entry.percent = percent;
+            entry.charging = charging;
+            entry.misses = 0;
+            entry.lastSeen = GetTickCount64();
+
+            DeviceReading reading;
+            reading.id = target.id;
+            reading.name = name;
+            reading.percent = percent;
+            reading.charging = charging;
+            reading.online = true;
+            out.push_back(std::move(reading));
+        }
+        else if (active)
+        {
+            Cache& entry = s_cache[target.id];
+            entry.misses = 0;
+            entry.lastSeen = GetTickCount64();
+
+            DeviceReading reading;
+            reading.id = target.id;
+            reading.name = name;
+            reading.percent = entry.percent;
+            reading.charging = entry.charging;
+            reading.online = true;
+            out.push_back(std::move(reading));
+        }
+        else if (known)
+        {
+            Cache& entry = cached->second;
+            if (++entry.misses <= 15)
+            {
+                // 接收器还在、手柄暂时没动静：沿用上次读数并标为休眠（灰色）。
+                DeviceReading reading;
+                reading.id = target.id;
+                reading.name = name;
+                reading.percent = entry.percent;
+                reading.charging = false;
+                reading.online = false;
+                out.push_back(std::move(reading));
+            }
+            else
+            {
+                s_cache.erase(cached);
+            }
+        }
+    }
+
+    // 接收器 / 手柄已经拔掉：清掉缓存，免得下次插回时先显示旧值。
+    for (auto it = s_cache.begin(); it != s_cache.end();)
+    {
+        if (std::find(present.begin(), present.end(), it->first) == present.end())
+        {
+            it = s_cache.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- XInput 兜底（Xbox 协议手柄）
+
+struct XInputBatteryInformation
+{
+    BYTE type;
+    BYTE level;
+};
+
+// WGI 也拿不到电池报告时的最后兜底：XInput 只有四档
+// （空 / 低 / 中 / 满），因此标记为近似值。
+void ReadXInput(std::vector<DeviceReading>& out, bool gameSirSeen)
+{
+    HMODULE module = LoadLibraryW(L"xinput1_4.dll");
+    if (!module)
+    {
+        module = LoadLibraryW(L"xinput1_3.dll");
+    }
+    if (!module)
+    {
+        return;
+    }
+
+    using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XInputBatteryInformation*);
+    const auto getBattery = reinterpret_cast<GetBatteryFn>(
+        GetProcAddress(module, "XInputGetBatteryInformation"));
+    if (!getBattery)
+    {
+        FreeLibrary(module);
+        return;
+    }
+
+    static const int kLevelPercent[4] = {5, 20, 55, 100};
+    for (DWORD slot = 0; slot < 4; ++slot)
+    {
+        XInputBatteryInformation info = {};
+        if (getBattery(slot, 0 /* BATTERY_DEVTYPE_GAMEPAD */, &info) != ERROR_SUCCESS)
+        {
+            continue;
+        }
+        // 只有无线手柄（碱性 / NiMH）才有档位；有线手柄读不到电量。
+        if ((info.type != 2 && info.type != 3) || info.level > 3)
+        {
+            continue;
+        }
+
+        DeviceReading reading;
+        reading.id = L"xinput:" + std::to_wstring(slot);
+        reading.name = gameSirSeen ? L"GameSir 手柄" : L"Xbox 无线手柄";
+        reading.percent = kLevelPercent[info.level];
+        reading.charging = false;
+        reading.online = true;
+        reading.approximate = true;
+        out.push_back(std::move(reading));
+    }
+
+    FreeLibrary(module);
+}
 } // namespace
 
 std::vector<DeviceReading> ReadAllDevices()
@@ -561,6 +1205,25 @@ std::vector<DeviceReading> ReadAllDevices()
     std::vector<DeviceReading> devices;
     ReadLogitech(devices);
     ReadAtk(devices);
+    ReadGameSir(devices);
+    ReadSteam(devices);
+
+    const auto hasIdPrefix = [&devices](const wchar_t* prefix) {
+        return std::any_of(devices.begin(), devices.end(), [prefix](const DeviceReading& device) {
+            return device.id.rfind(prefix, 0) == 0;
+        });
+    };
+    const bool gameSirSeen = hasIdPrefix(L"gamesir:");
+    const bool steamSeen = hasIdPrefix(L"steam:");
+
+    ReadWindowsGamingInput(devices, gameSirSeen, steamSeen);
+
+    // WGI 的百分比是精确值，有时就不再需要 XInput 的四档兜底；
+    // WGI 不可用（旧系统 / 手柄不给电池报告）时仍保留 XInput。
+    if (!hasIdPrefix(L"wgi:"))
+    {
+        ReadXInput(devices, gameSirSeen);
+    }
     return devices;
 }
 

@@ -2,9 +2,18 @@
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $compiler = (Get-Command g++ -ErrorAction Stop).Source
+$cCompiler = (Get-Command gcc -ErrorAction Stop).Source
 
 New-Item -ItemType Directory -Force (Join-Path $root 'build') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $root 'dist') | Out-Null
+
+# WinRT（Windows.Gaming.Input）部分必须按 C 编译：MinGW 的 WinRT 头在 C++ 模式下
+# 有 IReference<boolean> / IReference<BYTE> 的重复定义问题。
+$wgiObject = Join-Path $root 'build\wgi.o'
+& $cCompiler -std=c11 -O2 -DUNICODE -D_UNICODE -c (Join-Path $root 'src\wgi.c') -o $wgiObject
+if ($LASTEXITCODE -ne 0) {
+    throw "编译 wgi.c 失败（gcc 退出码 $LASTEXITCODE）"
+}
 
 $sources = @(
     'src\hid.cpp',
@@ -19,6 +28,7 @@ $arguments = @(
     '-DUNICODE', '-D_UNICODE',
     '-o', (Join-Path $root 'build\PeripheralBattery.exe')
 ) + $sources + @(
+    $wgiObject,
     '-lsetupapi', '-lhid', '-lcomctl32', '-lgdi32', '-luser32',
     '-lshell32', '-ladvapi32',
     '-static', '-static-libgcc', '-static-libstdc++'
