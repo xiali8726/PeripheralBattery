@@ -75,6 +75,10 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
             {
                 text += compact ? L"(充电)" : L"（充电中）";
             }
+            if (device.wired)
+            {
+                text += compact ? L"(有线)" : L"（有线连接）";
+            }
         }
         else
         {

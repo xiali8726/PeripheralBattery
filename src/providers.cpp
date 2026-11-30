@@ -411,34 +411,44 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             }
         }
 
-        // 新槽位：每轮都扫一遍。空槽位每次要等满超时（6 个槽位约 1.8 秒），
-        // 但轮询间隔是 60 秒，这点开销换来"设备醒来 / 新配对后最多一分钟就出现"，
-        // 比隔 9 分钟才扫一次更符合使用预期（否则鼠标睡醒后很久都不显示）。
-        for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
+        // 新槽位：每轮都扫，扫不到再补扫一轮。无线鼠标休眠时第一次查询往往
+        // 来不及唤醒（实测同一段代码有时 3/10 次才成功），多扫一遍明显更稳。
+        for (int pass = 0; pass < 2; ++pass)
         {
-            if (cache.slots.count(slot) != 0)
+            bool foundAny = false;
+            for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
             {
-                continue;
+                if (cache.slots.count(slot) != 0)
+                {
+                    foundAny = true;
+                    continue;
+                }
+                // 空槽位探测用稍短超时：6 个槽位 × 250ms 在一分钟的轮询里可以接受，
+                // 实测鼠标唤醒瞬间的首次回复要 120ms 以上（60ms 会漏），所以不能更短。
+                std::wstring name = QueryDeviceName(writer, reader, slot, 250);
+                if (name.empty())
+                {
+                    continue;
+                }
+                int percent = -1;
+                bool charging = false;
+                int accepted = -1;
+                SlotCache fresh;
+                if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
+                    !acceptReading(fresh, percent, accepted))
+                {
+                    continue;
+                }
+                fresh.name = name;
+                cache.slots.emplace(slot, std::move(fresh));
+                appendReading(slot, name, accepted, charging);
+                foundAny = true;
             }
-            // 空槽位探测用较短超时：60 秒一轮要扫 6 个槽位，空槽位等满 300ms
-            // 太浪费；真设备响应通常只要几毫秒，120ms 足够。
-            std::wstring name = QueryDeviceName(writer, reader, slot, 120);
-            if (name.empty())
+            if (foundAny)
             {
-                continue;
+                break;
             }
-            int percent = -1;
-            bool charging = false;
-            int accepted = -1;
-            SlotCache fresh;
-            if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
-                !acceptReading(fresh, percent, accepted))
-            {
-                continue;
-            }
-            fresh.name = name;
-            cache.slots.emplace(slot, std::move(fresh));
-            appendReading(slot, name, accepted, charging);
+            Sleep(150); // 给休眠设备一点唤醒时间再补扫
         }
 
         CloseHandle(writer);
@@ -914,6 +924,18 @@ std::vector<SteamTarget> FindSteamTargets(const std::vector<HidInterfaceInfo>& i
                            entry.second->inputLen, true, entry.first == 0x1102});
     }
 
+    // 同一台手柄可能同时以"有线"和"接收器"两种身份出现在系统里（接收器还
+    // 插在电脑上、手柄改插了数据线）。那是同一台设备，只保留一条：
+    // 有线身份更明确（不需要靠接收器转发），优先它。
+    const bool hasWired = std::any_of(targets.begin(), targets.end(),
+                                      [](const SteamTarget& target) { return target.wired; });
+    if (hasWired)
+    {
+        targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                     [](const SteamTarget& target) { return !target.wired; }),
+                      targets.end());
+    }
+
     return targets;
 }
 
@@ -935,7 +957,7 @@ void ReadSteam(std::vector<DeviceReading>& out)
     };
     static std::map<std::wstring, Cache> s_cache;
 
-    const ULONGLONG overallDeadline = GetTickCount64() + 7000;
+    const ULONGLONG overallDeadline = GetTickCount64() + 6000;
     std::vector<std::wstring> present;
 
     for (const auto& target : targets)
@@ -959,14 +981,11 @@ void ReadSteam(std::vector<DeviceReading>& out)
             continue;
         }
 
-        // 最近还在的槽位多听一会儿等电池帧（0x43 约 2.5 秒一帧）；
-        // 很久没动静的槽位只快速探一下，避免四个空槽位吃掉整轮预算。
-        const ULONGLONG now = GetTickCount64();
-        const bool recentlySeen = known && cached->second.lastSeen != 0 &&
-                                  now - cached->second.lastSeen < 5 * 60 * 1000;
-        const bool alwaysListen = target.wired;
-        const ULONGLONG start = now;
-        ULONGLONG slotDeadline = start + ((recentlySeen || alwaysListen) ? 3000 : 500);
+        // 有线身份只有一个槽位，可以一直听到整轮预算用完（0x43 约 2.5 秒一帧，
+        // 3 秒窗口偶尔刚好错过 → 第一次显示"电量未知"）。接收器有多槽位，
+        // 每槽 3 秒即可。
+        const ULONGLONG start = GetTickCount64();
+        ULONGLONG slotDeadline = target.wired ? overallDeadline : start + 3000;
         if (slotDeadline > overallDeadline)
         {
             slotDeadline = overallDeadline;
@@ -1028,16 +1047,23 @@ void ReadSteam(std::vector<DeviceReading>& out)
             case 0x43: // 电池状态：载荷第 0 字节充电状态、第 1 字节电量
                 if (bytes >= 15)
                 {
-                    const int state = report[1];
+                    // 最高位是接收器转发标志，真正有意义的是低 7 位
+                    // （实测同一台手柄交替报 0x81 / 0x83）。低 7 位按 SDL 的
+                    // EChargeState 解释：1 放电、2 充电、3 电源校验、4 充满。
+                    const int state = report[1] & 0x7F;
                     const int level = report[2];
-                    // 充电状态字节的取值（SDL EChargeState）：0 重置、1 放电、
-                    // 2 充电、3 电源校验（插着线时常见）、4 充满。旧代码只认
-                    // 1/2/4，接电源或充电座时整帧被丢弃 → 手柄一直显示不出来。
-                    // 只要电量在 0..100 就采用；3 只表示"在验电源"，视为未充电。
+                    // 输入电压与电池电压，用来判断"到底有没有接外部电源"。
+                    // SDL 把 3（电源校验）当作 unknown，但实测插着线时状态就在
+                    // 1 和 3 之间跳、且输入电压明显高于电池电压 —— 只看状态位
+                    // 会永远显示"未充电"。这里用电压差兜底。
+                    const int batteryMv = report[3] | (report[4] << 8);
+                    const int inputMv = report[7] | (report[8] << 8);
+                    const bool externalPower = inputMv > batteryMv + 200;
+
                     if (level <= 100)
                     {
                         percent = level;
-                        charging = (state == 2 || state == 4);
+                        charging = (state == 2 || state == 4 || state == 3 || externalPower);
                         haveBattery = true;
                         active = true;
                     }
@@ -1070,13 +1096,14 @@ void ReadSteam(std::vector<DeviceReading>& out)
             {
                 break;
             }
-            // 先看到状态帧、但还没等到电池帧：延长监听（0x43 约 2.5 秒一帧）。
-            if (active && !known)
+            // 先看到状态帧、说明这个槽位上有醒着的手柄，再把窗口延长到 3 秒
+            // 等电池帧（0x43 约 2.5 秒一帧）。没动静的槽位不会被延长。
+            if (active)
             {
-                slotDeadline = start + 3000;
-                if (slotDeadline > overallDeadline)
+                const ULONGLONG extended = start + 3000;
+                if (extended > slotDeadline)
                 {
-                    slotDeadline = overallDeadline;
+                    slotDeadline = extended > overallDeadline ? overallDeadline : extended;
                 }
             }
         }
@@ -1103,6 +1130,7 @@ void ReadSteam(std::vector<DeviceReading>& out)
             reading.percent = percent;
             reading.charging = charging;
             reading.online = true;
+            reading.wired = target.wired;
             out.push_back(std::move(reading));
         }
         else if (active)
@@ -1117,6 +1145,7 @@ void ReadSteam(std::vector<DeviceReading>& out)
             reading.percent = entry.percent;
             reading.charging = entry.charging;
             reading.online = true;
+            reading.wired = target.wired;
             out.push_back(std::move(reading));
         }
         else if (known)
