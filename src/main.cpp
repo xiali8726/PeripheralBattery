@@ -117,7 +117,7 @@ HMENU BuildTrayMenu()
 
     HMENU styleMenu = CreatePopupMenu();
     AppendMenuW(styleMenu, MF_STRING, kMenuStyleRings, L"同心圆环");
-    AppendMenuW(styleMenu, MF_STRING, kMenuStyleBars, L"进度条");
+    AppendMenuW(styleMenu, MF_STRING, kMenuStyleBars, L"胶囊条");
     CheckMenuRadioItem(styleMenu, kMenuStyleRings, kMenuStyleBars,
                        g_style == TrayIconStyle::Bars ? kMenuStyleBars : kMenuStyleRings,
                        MF_BYCOMMAND);
@@ -209,7 +209,7 @@ bool LoadAutostartSetting()
     return value != 0;
 }
 
-// 图标样式：0=同心圆环，1=进度条；默认圆环。
+// 图标样式：0=同心圆环，1=胶囊条；默认圆环。
 TrayIconStyle LoadStyleSetting()
 {
     DWORD value = 0;
