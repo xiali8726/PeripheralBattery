@@ -19,9 +19,6 @@ constexpr uint32_t kOffline = 0xFF8A8A8A;
 // 未填充部分的暗轨道（半透明，压深色任务栏背景）
 constexpr uint32_t kTrack = 0x662E2E2E;
 
-
-
-constexpr int kMaxIconDevices = 3;
 constexpr int kSuperSample = 4; // 4x 超采样后盒式降采样，得到抗锯齿
 
 struct Image

@@ -25,6 +25,13 @@ typedef HRESULT(WINAPI* WindowsCreateStringReferenceFn)(PCWSTR, UINT32, HSTRING_
 typedef PCWSTR(WINAPI* WindowsGetStringRawBufferFn)(HSTRING, UINT32*);
 typedef HRESULT(WINAPI* WindowsDeleteStringFn)(HSTRING);
 
+// WinRT 的手柄列表是异步填充的：每这么多毫秒重新取一次容器。
+static const DWORD kWgiPollIntervalMs = 200;
+// 最多轮询这么多轮（防止调用方传超大 waitMs 时卡太久）。
+static const int kWgiMaxRounds = 25;
+// Windows 对不少手柄给 1000/1000 的占位容量，与"真的满电"无法区分。
+static const UINT32 kWgiPlaceholderCapacity = 1000;
+
 static RoInitializeFn g_roInitialize;
 static RoGetActivationFactoryFn g_roGetActivationFactory;
 static WindowsCreateStringReferenceFn g_createStringReference;
@@ -147,19 +154,19 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
     // WinRT 的手柄列表是异步填充的，而且**首次拿到的容器往往一直是空的**：实测
     // 同一个空容器反复 get_Size 几分钟都不变，必须重新调用
     // get_RawGameControllers 才能拿到填充后的新容器（这也是旧实现永远读到 0 条
-    // 的原因）。这里每 200ms 重新取一次，最多等 waitMs。
+    // 的原因）。这里每隔 kWgiPollIntervalMs 重新取一次，最多等 waitMs。
     //
     // 注意循环结尾必须再查一次 Size：最后一轮刚刚重新取到容器时，循环就结束了，
     // 若不补这一次检查，刚好在这一轮出现的设备会被整个丢掉——实测手柄从
     // 0x100A 切换成 0x1004 时就踩过这个坑。
-    rounds = waitMs / 200;
+    rounds = (int)(waitMs / (int)kWgiPollIntervalMs);
     if (rounds < 1)
     {
         rounds = 1;
     }
-    if (rounds > 25)
+    if (rounds > kWgiMaxRounds)
     {
-        rounds = 25;
+        rounds = kWgiMaxRounds;
     }
     for (attempt = 0; attempt < rounds; ++attempt)
     {
@@ -177,7 +184,7 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
             controllers = NULL;
         }
 
-        Sleep(200);
+        Sleep(kWgiPollIntervalMs);
         if (FAILED(g_statics->lpVtbl->get_RawGameControllers(g_statics, &controllers)) ||
             !controllers)
         {
@@ -277,7 +284,7 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
             CopyFallbackName(&device);
             ok = 1; // 先标记"设备存在"，电量下面再决定
 
-            if (remaining == 1000 && full == 1000)
+            if (remaining == kWgiPlaceholderCapacity && full == kWgiPlaceholderCapacity)
             {
                 device.percent = -1; // 占位值，不给数字
                 device.charging = 0;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,15 @@ constexpr UINT_PTR kPollTimer = 1;
 constexpr UINT_PTR kDebounceTimer = 2;
 constexpr UINT_PTR kAddRetryTimer = 3;
 constexpr UINT kPollIntervalMs = 60 * 1000;
+// USB 拔插后等这么久再刷新：一次插拔会连发好几个 WM_DEVICECHANGE。
+constexpr UINT kDebounceDelayMs = 800;
+// Explorer 可能还没准备好接托盘图标；失败后每隔这么久重试一次，最多这么多次。
+constexpr UINT kTrayAddRetryMs = 2000;
+constexpr int kMaxTrayAddAttempts = 5;
+
+// 诊断输出与菜单项的临时行缓冲长度。
+constexpr size_t kDiagnosticLineChars = 512;
+constexpr size_t kMenuTextChars = 256;
 
 constexpr UINT kMenuRefresh = 1001;
 constexpr UINT kMenuAutostart = 1002;
@@ -45,6 +55,9 @@ bool g_autostart = true;
 TrayIconStyle g_style = TrayIconStyle::Rings;
 UINT g_taskbarCreated = 0;
 int g_addAttempts = 0;
+
+// 托盘提示的长度上限：NOTIFYICONDATA.szTip 是 128 个 wchar，必须留终止符。
+constexpr size_t kTooltipChars = std::size(g_tray.szTip) - 1;
 
 std::wstring ExecutablePath()
 {
@@ -108,13 +121,12 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
 
 void BuildTooltip()
 {
-    const std::vector<DeviceReading> shown = SelectTrayDevices(g_devices);
     std::wstring tip;
-    for (const auto& device : shown)
+    for (const auto& device : g_devices)
     {
         if (!tip.empty())
         {
-            tip += L"  |  ";
+            tip += L"\n";
         }
         tip += FormatDevice(device, true);
     }
@@ -123,19 +135,8 @@ void BuildTooltip()
         tip = L"未检测到外设";
     }
 
-    // 图标只画最低 3 台；还有更多设备时在提示里说明，避免误以为只有这些。
-    const size_t hidden = g_devices.size() > shown.size() ? g_devices.size() - shown.size() : 0;
-    if (hidden > 0)
-    {
-        const std::wstring suffix = L"  |  另 " + std::to_wstring(hidden) + L" 台";
-        if (tip.size() + suffix.size() < 120)
-        {
-            tip += suffix;
-        }
-    }
-
-    wcsncpy(g_tray.szTip, tip.c_str(), 127);
-    g_tray.szTip[127] = L'\0';
+    wcsncpy(g_tray.szTip, tip.c_str(), kTooltipChars);
+    g_tray.szTip[kTooltipChars] = L'\0';
 }
 
 HMENU BuildTrayMenu()
@@ -152,10 +153,11 @@ HMENU BuildTrayMenu()
     }
     else
     {
-        if (g_devices.size() > 3)
+        if (static_cast<int>(g_devices.size()) > kMaxIconDevices)
         {
             const std::wstring header = L"共 " + std::to_wstring(g_devices.size()) +
-                                        L" 台设备（图标只显示电量最低的 3 台）";
+                                        L" 台设备（图标只显示电量最低的 " +
+                                        std::to_wstring(kMaxIconDevices) + L" 台）";
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header.c_str());
         }
         for (const auto& device : SortDevicesByBattery(g_devices))
@@ -223,10 +225,10 @@ void AddTrayIcon()
     }
 
     // Explorer 可能尚未就绪（例如刚登录）；稍后重试，最多 5 次。
-    if (g_addAttempts < 5)
+    if (g_addAttempts < kMaxTrayAddAttempts)
     {
         ++g_addAttempts;
-        SetTimer(g_window, kAddRetryTimer, 2000, nullptr);
+        SetTimer(g_window, kAddRetryTimer, kTrayAddRetryMs, nullptr);
     }
 }
 
@@ -433,8 +435,8 @@ int RunDump()
     WriteStdout(L"interfaces=" + std::to_wstring(interfaces.size()));
     for (const auto& iface : interfaces)
     {
-        wchar_t line[512];
-        swprintf(line, 512, L"vid=%04X pid=%04X mi=%d up=%04X u=%04X in=%d out=%d f=%d",
+        wchar_t line[kDiagnosticLineChars];
+        swprintf(line, kDiagnosticLineChars, L"vid=%04X pid=%04X mi=%d up=%04X u=%04X in=%d out=%d f=%d",
                  iface.vid, iface.pid, iface.interfaceNumber, iface.usagePage, iface.usage,
                  iface.inputLen, iface.outputLen, iface.featureLen);
         WriteStdout(line);
@@ -447,8 +449,8 @@ int RunDump()
     WriteStdout(L"wgi_controllers=" + std::to_wstring(count));
     for (int i = 0; i < count; ++i)
     {
-        wchar_t line[512];
-        swprintf(line, 512, L"wgi vid=%04X pid=%04X pct=%d chg=%d full=%d name=%ls",
+        wchar_t line[kDiagnosticLineChars];
+        swprintf(line, kDiagnosticLineChars, L"wgi vid=%04X pid=%04X pct=%d chg=%d full=%d name=%ls",
                  controllers[i].vendorId, controllers[i].productId, controllers[i].percent,
                  controllers[i].charging, controllers[i].fullCapacity, controllers[i].name);
         WriteStdout(line);
@@ -473,8 +475,8 @@ int RunDevices()
     }
     for (const auto& device : devices)
     {
-        wchar_t line[512];
-        swprintf(line, 512, L"id=%-34ls pct=%3d online=%d charging=%d name=%ls", device.id.c_str(),
+        wchar_t line[kDiagnosticLineChars];
+        swprintf(line, kDiagnosticLineChars, L"id=%-34ls pct=%3d online=%d charging=%d name=%ls", device.id.c_str(),
                  device.percent, device.online ? 1 : 0, device.charging ? 1 : 0, device.name.c_str());
         WriteStdout(line);
     }
@@ -492,8 +494,8 @@ int RunMenuDump()
     const int count = GetMenuItemCount(menu);
     for (int i = 0; i < count; ++i)
     {
-        wchar_t text[256] = {};
-        GetMenuStringW(menu, i, text, 256, MF_BYPOSITION);
+        wchar_t text[kMenuTextChars] = {};
+        GetMenuStringW(menu, i, text, kMenuTextChars, MF_BYPOSITION);
         WriteStdout(text);
     }
     DestroyMenu(menu);
@@ -593,7 +595,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
 
     case WM_DEVICECHANGE:
-        SetTimer(window, kDebounceTimer, 800, nullptr);
+        SetTimer(window, kDebounceTimer, kDebounceDelayMs, nullptr);
         return 0;
 
     case WM_COMMAND:
