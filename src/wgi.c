@@ -152,6 +152,10 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
     // 同一个空容器反复 get_Size 几分钟都不变，必须重新调用
     // get_RawGameControllers 才能拿到填充后的新容器（这也是旧实现永远读到 0 条
     // 的原因）。这里每 200ms 重新取一次，最多等 waitMs。
+    //
+    // 注意循环结尾必须再查一次 Size：最后一轮刚刚重新取到容器时，循环就结束了，
+    // 若不补这一次检查，刚好在这一轮出现的设备会被整个丢掉——实测手柄从
+    // 0x100A 切换成 0x1004 时就踩过这个坑。
     rounds = waitMs / 200;
     if (rounds < 1)
     {
@@ -182,6 +186,14 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
             !controllers)
         {
             return 0;
+        }
+    }
+    // 补最后一次检查（最后一轮刚取到容器就退出循环的情况）。
+    if (controllers && count == 0)
+    {
+        if (FAILED(controllers->lpVtbl->get_Size(controllers, &count)))
+        {
+            count = 0;
         }
     }
     if (!controllers || count == 0)

@@ -2,6 +2,8 @@
 #include "hid.h"
 #include "wgi.h"
 
+#include <setupapi.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -411,44 +413,31 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             }
         }
 
-        // 新槽位：每轮都扫，扫不到再补扫一轮。无线鼠标休眠时第一次查询往往
-        // 来不及唤醒（实测同一段代码有时 3/10 次才成功），多扫一遍明显更稳。
-        for (int pass = 0; pass < 2; ++pass)
+        // 新槽位：每轮扫一遍。空槽位每次要等满超时（6 个槽位约 1.5 秒），
+        // 但轮询间隔是 60 秒，这点开销换来"设备醒来 / 新配对后最多一分钟就出现"。
+        for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
         {
-            bool foundAny = false;
-            for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
+            if (cache.slots.count(slot) != 0)
             {
-                if (cache.slots.count(slot) != 0)
-                {
-                    foundAny = true;
-                    continue;
-                }
-                // 空槽位探测用稍短超时：6 个槽位 × 250ms 在一分钟的轮询里可以接受，
-                // 实测鼠标唤醒瞬间的首次回复要 120ms 以上（60ms 会漏），所以不能更短。
-                std::wstring name = QueryDeviceName(writer, reader, slot, 250);
-                if (name.empty())
-                {
-                    continue;
-                }
-                int percent = -1;
-                bool charging = false;
-                int accepted = -1;
-                SlotCache fresh;
-                if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
-                    !acceptReading(fresh, percent, accepted))
-                {
-                    continue;
-                }
-                fresh.name = name;
-                cache.slots.emplace(slot, std::move(fresh));
-                appendReading(slot, name, accepted, charging);
-                foundAny = true;
+                continue;
             }
-            if (foundAny)
+            std::wstring name = QueryDeviceName(writer, reader, slot, 250);
+            if (name.empty())
             {
-                break;
+                continue;
             }
-            Sleep(150); // 给休眠设备一点唤醒时间再补扫
+            int percent = -1;
+            bool charging = false;
+            int accepted = -1;
+            SlotCache fresh;
+            if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
+                !acceptReading(fresh, percent, accepted))
+            {
+                continue;
+            }
+            fresh.name = name;
+            cache.slots.emplace(slot, std::move(fresh));
+            appendReading(slot, name, accepted, charging);
         }
 
         CloseHandle(writer);
@@ -514,10 +503,11 @@ void ReadAtk(std::vector<DeviceReading>& out)
     {
         uint16_t pid;
         const wchar_t* name;
+        bool wired;
     };
     const Target targets[] = {
-        {0x5088, L"ATK V75X"},
-        {0x5055, L"ATK V75X（有线）"},
+        {0x5088, L"ATK V75X", false},
+        {0x5055, L"ATK V75X", true}, // 有线身份：连接方式由 wired 标记统一显示，不写进名字
     };
 
     for (const auto& target : targets)
@@ -563,6 +553,7 @@ void ReadAtk(std::vector<DeviceReading>& out)
             reading.percent = percent;
             reading.charging = charging;
             reading.online = true;
+            reading.wired = target.wired;
             out.push_back(std::move(reading));
             break;
         }
@@ -722,22 +713,59 @@ void ReadGameSir(std::vector<DeviceReading>& out)
 
 // ---------------------------------------------------------------- Windows.Gaming.Input（Xbox 协议 / Nexus 系列）
 
-// Windows.Gaming.Input 能给出精确百分比 + 充电状态的型号（含只走 Xbox 协议、
-// 没有厂商 HID 状态通道的 GameSir Nexus 系列）。有线手柄没有可信电量，跳过。
+// 系统里是否存在 Xbox 类设备（XboxComposite）。
+// 原生 XGIP 身份的手柄不会暴露 0001:0005 的 HID gamepad 集合，只能靠 PnP 判断。
+bool HasXboxClassDevice()
+{
+    // GUID {05f5cfe2-4733-4950-a6bb-07aad01a3a84} 是 XboxComposite 的类 GUID。
+    static const GUID kXboxClass = {
+        0x05f5cfe2, 0x4733, 0x4950, {0xa6, 0xbb, 0x07, 0xaa, 0xd0, 0x1a, 0x3a, 0x84}};
+
+    HDEVINFO set = SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
+                                        DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    bool found = false;
+    SP_DEVINFO_DATA data = {};
+    data.cbSize = sizeof(data);
+    for (DWORD index = 0; SetupDiEnumDeviceInfo(set, index, &data); ++index)
+    {
+        if (IsEqualGUID(data.ClassGuid, kXboxClass))
+        {
+            found = true;
+            break;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
 void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSeen,
                             bool steamSeen)
 {
-    // WinRT 只认 Xbox 协议手柄。没有对应的 USB 设备时不必等它填充列表
-    // （那要白等好几秒），给个很短的窗口快速确认一下即可。
+    // WinRT 只认 Xbox 协议手柄。没有 Xbox 类设备时不必等它填充列表（那要
+    // 白等好几秒），给个短窗口快速确认一下即可。
+    //
+    // 注意：手柄走原生 XGIP 身份（如 GameSir 的 3537:1004）时，系统里**没有**
+    // 0001:0005 的 HID gamepad 集合，不能只靠 HID 枚举判断。这里同时检查
+    // XboxComposite 类设备，否则会把真手柄误判成"没有"而错过读数。
     const auto interfaces = EnumerateHidInterfaces();
-    const bool xboxLike = std::any_of(
+    bool xboxLike = std::any_of(
         interfaces.begin(), interfaces.end(), [](const HidInterfaceInfo& iface) {
             return iface.usagePage == 0x0001 && iface.usage == 0x0005; // 标准 gamepad 集合
         });
 
+    if (!xboxLike)
+    {
+        // 退一步看 PnP：有没有 XboxComposite 类设备。
+        xboxLike = HasXboxClassDevice();
+    }
+
     WgiDevice readings[8] = {};
     const int count =
-        xboxLike ? WgiReadBatteries(readings, 8) : WgiReadBatteriesWait(readings, 8, 200);
+        xboxLike ? WgiReadBatteries(readings, 8) : WgiReadBatteriesWait(readings, 8, 400);
     if (count <= 0)
     {
         return;
