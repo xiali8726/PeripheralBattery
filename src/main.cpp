@@ -121,18 +121,37 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
 
 void BuildTooltip()
 {
+    // szTip 只有 127 个字符可用，一屏放不下时**在整行边界截断**并补省略号，
+    // 免得把最后一台设备的名字切成半截。
+    constexpr size_t kEllipsisChars = 1; // L"…"
+    constexpr size_t kBudget = kTooltipChars - kEllipsisChars;
+
     std::wstring tip;
+    bool hasMore = false;
     for (const auto& device : g_devices)
     {
-        if (!tip.empty())
+        const std::wstring line = FormatDevice(device, true);
+        const size_t separator = tip.empty() ? 0 : 1; // 行间换行符
+        if (tip.size() + separator + line.size() > kBudget)
+        {
+            // 第一台就放不下时不再截断内容，直接交给最后的 wcsncpy 硬截。
+            hasMore = !tip.empty();
+            break;
+        }
+        if (separator != 0)
         {
             tip += L"\n";
         }
-        tip += FormatDevice(device, true);
+        tip += line;
     }
+
     if (tip.empty())
     {
         tip = L"未检测到外设";
+    }
+    else if (hasMore)
+    {
+        tip += L"…";
     }
 
     wcsncpy(g_tray.szTip, tip.c_str(), kTooltipChars);
@@ -502,6 +521,17 @@ int RunMenuDump()
     return 0;
 }
 
+// 诊断：打印实际生成的悬停提示（含长度），用于确认排版与截断是否符合预期。
+int RunTooltipDump()
+{
+    g_devices = ReadAllDevices();
+    BuildTooltip();
+    const std::wstring tip = g_tray.szTip;
+    WriteStdout(L"length=" + std::to_wstring(tip.size()));
+    WriteStdout(tip);
+    return 0;
+}
+
 // 命令行诊断子命令：只打印信息，不创建窗口。
 struct DiagnosticCommand
 {
@@ -514,6 +544,7 @@ const DiagnosticCommand kDiagnosticCommands[] = {
     {L"--dump", RunDump},
     {L"--probe", RunProbe},
     {L"--menu-dump", RunMenuDump},
+    {L"--tooltip-dump", RunTooltipDump},
 };
 
 // 返回子命令的退出码；argv[1] 不是已知子命令时返回 -1，让程序按托盘程序启动。
