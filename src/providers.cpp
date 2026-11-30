@@ -1,4 +1,4 @@
-﻿#include "providers.h"
+#include "providers.h"
 #include "hid.h"
 
 #include <algorithm>
@@ -316,9 +316,11 @@ void ReadLogitech(std::vector<DeviceReading>& out)
         // 也缓存下来，每 3 轮才重新扫一次。
         struct ReceiverCache
         {
-            uint8_t slot = 0;      // 0 表示还没成功过
+            uint8_t slot = 0;       // 0 表示还没成功过
             std::wstring name;
-            int emptyScans = 0;    // 连续扫描无果的次数
+            int emptyScans = 0;     // 连续扫描无果的次数
+            int trustedPercent = -1; // 最近一次通过校验的电量
+            int pendingPercent = -1; // 存疑的大幅跳变，等下一轮复现才采信
         };
         static std::map<std::wstring, ReceiverCache> s_cache;
         ReceiverCache& cache = s_cache[paths.writer];
@@ -334,15 +336,53 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             out.push_back(std::move(reading));
         };
 
+        // 决定本轮读数是否可信。电量在 60 秒内不可能突变 20% 以上，
+        // 超过就当作唤醒瞬间的坏值：先不更新，等下一轮复现再采信。
+        const auto acceptReading = [&cache](int value, int& accepted) {
+            if (cache.trustedPercent < 0)
+            {
+                cache.trustedPercent = value;
+                accepted = value;
+                return true;
+            }
+            if (std::abs(value - cache.trustedPercent) <= 20)
+            {
+                cache.trustedPercent = value;
+                cache.pendingPercent = -1;
+                accepted = value;
+                return true;
+            }
+            if (cache.pendingPercent >= 0 && std::abs(value - cache.pendingPercent) <= 3)
+            {
+                cache.trustedPercent = value;
+                cache.pendingPercent = -1;
+                accepted = value;
+                return true;
+            }
+            cache.pendingPercent = value;
+            return false;
+        };
+
         int percent = -1;
         bool charging = false;
+        int accepted = -1;
 
         if (cache.slot != 0)
         {
-            // 已知槽位：只探它。失败就是设备休眠/不在，不必回头全量扫描。
-            if (ReadLogiBattery(writer, reader, cache.slot, percent, charging))
+            // 已知槽位：仍然先查设备名。设备休眠时名字查不到，
+            // 这一步会挡住唤醒瞬间返回的无效电量（实测出现过 57% 这种假值）。
+            cache.name = QueryDeviceName(writer, reader, cache.slot);
+            if (cache.name.empty())
             {
-                appendReading(cache.slot, cache.name, percent, charging);
+                CloseHandle(writer);
+                CloseHandle(reader);
+                continue; // 设备在睡：本轮无数据，上层沿用上次的有效读数
+            }
+
+            if (ReadLogiBattery(writer, reader, cache.slot, percent, charging) &&
+                acceptReading(percent, accepted))
+            {
+                appendReading(cache.slot, cache.name, accepted, charging);
             }
             CloseHandle(writer);
             CloseHandle(reader);
@@ -375,9 +415,15 @@ void ReadLogitech(std::vector<DeviceReading>& out)
                 continue;
             }
 
+            if (!acceptReading(percent, accepted))
+            {
+                cache.name.clear();
+                continue;
+            }
+
             cache.slot = device;
             cache.emptyScans = 0;
-            appendReading(device, cache.name, percent, charging);
+            appendReading(device, cache.name, accepted, charging);
             found = true;
         }
 
