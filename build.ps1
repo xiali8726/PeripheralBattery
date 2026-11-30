@@ -41,4 +41,21 @@ if ($LASTEXITCODE -ne 0) {
 
 Copy-Item (Join-Path $root 'build\PeripheralBattery.exe') (Join-Path $root 'dist\PeripheralBattery.exe') -Force
 $file = Get-Item (Join-Path $root 'dist\PeripheralBattery.exe')
+
+# 工作区目录可能带 Low 完整性标签（DSH 工作区常见），编译产物会继承它。
+# Low 进程里 WinRT 的 RoGetActivationFactory 会被 UIPI 拒绝，
+# Windows.Gaming.Input 就读不到 Xbox 手柄 —— 表现为"手柄电量未知"。
+# 注意：**无法就地提升**（目录是 Low，子文件被继承规则锁住，icacls 会 Access denied），
+# 但**复制到普通目录后标签不会跟着走**，所以 install.ps1 装到 %LOCALAPPDATA% 后
+# 就是 Medium、可以正常读手柄。这里只做提示，避免踩坑。
+$label = (icacls $file.FullName 2>&1 | Select-String 'Mandatory Label' | ForEach-Object { $_.Line }) -join ''
+if ($label -match 'Low Mandatory Level') {
+    Write-Host ''
+    Write-Host '注意：当前工作区目录带 Low 完整性标签，dist 里的 exe 直接运行会读不到'
+    Write-Host '      手柄电量（WinRT/Windows.Gaming.Input 被 UIPI 拦住）。'
+    Write-Host '      请用 install.ps1 安装到 %LOCALAPPDATA% 后再运行 —— 复制出来的文件'
+    Write-Host '      不带 Low 标签，功能正常。'
+    Write-Host ''
+}
+
 Write-Host ("已生成 dist\PeripheralBattery.exe（{0:N0} 字节）" -f $file.Length)

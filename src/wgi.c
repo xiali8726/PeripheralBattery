@@ -278,6 +278,7 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
         {
             device.vendorId = vendorId;
             device.productId = productId;
+            device.fullCapacity = (int)full;
             CopyFallbackName(&device);
             ok = 1; // 先标记"设备存在"，电量下面再决定
 

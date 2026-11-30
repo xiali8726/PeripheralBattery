@@ -28,7 +28,8 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 | --- | --- | --- | --- |
 | 罗技 G304 X LIGHTSPEED | `046D:C0A7` | HID++ 2.0，Feature `0x1004` Unified Battery | 60% |
 | ATK V75X | `320F:5088`（2.4G） | 厂商 HID 报告 `reportId=4`，命令 `00 00 1A 06` | 76% |
-| GameSir `3537:100A`（Xbox 360 兼容模式） | 有线 / 2.4G | `Windows.Gaming.Input` 的 BatteryReport | 已在本机识别到，但只报 `1000/1000` 占位，显示“电量未知” |
+| GameSir G7 Pro（`3537:1004`，原生 XGIP） | 2.4G / 有线 | `Windows.Gaming.Input` 的 BatteryReport | **40%，实测通过**（Windows 每 10% 一档，见下） |
+| GameSir `3537:100A`（Xbox 360 兼容模式） | 有线 / 2.4G | `Windows.Gaming.Input` 的 BatteryReport | 只有 `1000/1000` 占位，显示“电量未知” |
 | GameSir G7 Pro 8K / Cyclone 2 等 | `3537:10C5` / `10C6` 等 | 厂商集合 `FFF0:0040`，`0F 0B` → 状态帧 `0x12` | 协议来自 GameSir Connect，尚未在本机实测 |
 | Steam Controller（2025） | `28DE:1302` / `1304` / `1305` | SDL Triton 协议，被动监听 `0x43` | 接收器上已抓到 `0x43` 电池帧（74%），有线身份尚未实测 |
 | Steam Controller（2015） | `28DE:1102` / `1142` | 被动监听 64 字节 `01 00 04` 电池帧 | 协议来自 Linux `hid-steam`，尚未在本机实测 |
@@ -64,7 +65,9 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 在 `3537` 的厂商集合 `FFF0:0040` 上发一条只读的「读取当前配置档」请求（output report `0x0F`，命令 `0x0B`），手柄回 input report `0x12`：第 35 字节充电状态（1=充电），第 36 字节电量百分比。全零状态帧会被跳过（充电座身份会先回一帧全零）。
 
 - 同型号的「有线」和「接收器」是两个 PID，但显示名相同，会合并成一条；
-- 手柄处于 Xbox 360 兼容模式（例如 `3537:100A`）时，厂商集合对 `0F 0B` 完全不回帧，此时退回 Windows.Gaming.Input；
+- 手柄处于 Xbox 360 兼容模式（`3537:100A`）时，厂商集合对 `0F 0B` 完全不回帧（整帧 / 两字节 / `HidD_SetOutputReport` 三种写法都实测过，见 `--gamesir-raw`），且 Windows 只给 `1000/1000` 占位，此时显示「电量未知」；
+- 手柄处于原生 XGIP 身份（`3537:1004`）时，系统里**没有任何 3537 的 HID 集合**（设备挂在 `XboxComposite` 类下），厂商通道无从打开，只能拿 `Windows.Gaming.Input` 的电池报告：满容量固定报 `1000`，剩余容量按 **10% 一档** 给（`400` = 40% 档）。所以它和 GameSir Nexus 的读数天然会有最多一档（约 9 个百分点）的差，例如 Nexus 显示 49% 时这里显示 40%。这种读数会标注 **≈** 与「粗略估算」，不会当成精确值；
+- 手柄在 `100A` / `1004` 之间来回切换时，两条同名记录会按「厂商 + 显示名」合并成一条（优先保留读到电量、且不是粗估的那条），id 只按厂商编号，切模式不会多出一条；
 - 手柄不在当前配置文件上时也能读，请求是只读的。
 
 ### Steam Controller
@@ -75,7 +78,7 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 
 ### Xbox 协议手柄（Windows.Gaming.Input / XInput）
 
-Xbox 协议手柄优先读 Windows.Gaming.Input 的电池报告（精确百分比 + 充电状态，见下节）；WGI 拿不到报告时才用 `xinput1_4.dll` / `xinput1_3.dll` 的 `XInputGetBatteryInformation` 兜底。它只有空 / 低 / 中 / 满四档，换算成 5% / 20% / 55% / 100%，在菜单和提示里标注 **≈** 与「四档估算」。有线（`BatteryType=1`）不读——有线手柄本来就没有可信电量。
+Xbox 协议手柄优先读 Windows.Gaming.Input 的电池报告（见下节）；WGI 拿不到报告时才用 `xinput1_4.dll` / `xinput1_3.dll` 的 `XInputGetBatteryInformation` 兜底。它只有空 / 低 / 中 / 满四档，换算成 5% / 20% / 55% / 100%，在菜单和提示里标注 **≈** 与「粗略估算」。有线（`BatteryType=1`）不读——有线手柄本来就没有可信电量。WGI 报告满容量恰好为 `1000`（Windows 的占位满容量，即读数只有 10% 粒度）时同样标注为估算。
 
 ## 资源占用
 
@@ -97,7 +100,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 2. 复制到 `%LOCALAPPDATA%\PeripheralBattery\PeripheralBattery.exe`；
 3. 启动程序。
 
-> **务必安装到普通目录**（如 `%LOCALAPPDATA%`）。放在被标记为 Low 完整性级别的目录（某些沙箱/工作区）时，进程会继承 Low 令牌，Windows 的 UIPI 会拒绝托盘注册，表现为“进程在跑但看不到图标”。
+> **务必安装到普通目录**（如 `%LOCALAPPDATA%`）。放在被标记为 Low 完整性级别的目录（某些沙箱/工作区）时，进程会继承 Low 令牌，会同时坏两件事：
+>
+> 1. Windows 的 UIPI 拒绝托盘注册，表现为“进程在跑但看不到图标”；
+> 2. WinRT 的 `RoGetActivationFactory` 被 UIPI 拦住，`Windows.Gaming.Input` 读不到 Xbox 协议手柄，表现为“手柄电量未知”。
+>
+> 注意 Low 标签**无法就地去除**（`icacls /setintegritylevel` 会报 Access denied，因为父目录的继承规则锁住了），但**复制到普通目录后不会跟着走**。所以 `build.ps1` 在检测到工作区带 Low 标签时会打印提示，`install.ps1` 会检查安装后的标签并在必要时提升到 Medium。直接双击 `dist\` 里的 exe 是错误用法。
 
 ### 方式二：手动
 
@@ -214,7 +222,7 @@ BatteryType = 2（碱性）/ 3（NiMH）才有档位；1（有线）不读
 BatteryLevel = 0/1/2/3 → 5% / 20% / 55% / 100%
 ```
 
-只有四档，因此这些读数在菜单和提示里会标注 **≈** 和「四档估算」。只要 WGI 读到了任意一台手柄，就不再跑 XInput，避免同一台手柄显示两遍。
+只有四档，因此这些读数在菜单和提示里会标注 **≈** 和「粗略估算」。只要 WGI 读到了任意一台手柄，就不再跑 XInput，避免同一台手柄显示两遍。
 
 ## 扩展更多外设
 
@@ -262,8 +270,11 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 # 逐设备打印 id（logi: / atk: / gamesir: / steam: / xinput:）、电量与在线状态
 .\PeripheralBattery.exe --devices
 
-# 列出所有 HID 接口及其 usage page / 报告长度
+# 列出所有 HID 接口及其 usage page / 报告长度（含 WGI 手柄的满容量与 XInput 原始档位）
 .\PeripheralBattery.exe --dump
+
+# 在 GameSir 的 fff0:0040 集合上试三种请求写法，打印原始响应帧
+.\PeripheralBattery.exe --gamesir-raw
 
 # 导出 64x64 图标效果（BMP）
 .\PeripheralBattery.exe --preview icon.bmp
@@ -276,9 +287,10 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 
 - 需要 2.4G 接收器插在电脑上；设备深度休眠时读不到，会显示上次读数并标注“休眠”。
 - 罗技老型号若只有 `0x1001` 电压，百分比是按曲线估算，不是设备精确上报。
-- **GameSir**：带 `FFF0:0040` 厂商状态通道的型号（G7 Pro 8K、Cyclone 2 等）走厂商协议；Xbox 360 兼容模式（如 `3537:100A`）下厂商通道不回帧，退回 `Windows.Gaming.Input`；两者都拿不到可信电量时显示「电量未知」，不会编造 100%。
+- **GameSir**：带 `FFF0:0040` 厂商状态通道的型号（G7 Pro 8K、Cyclone 2 等）走厂商协议；Xbox 360 兼容模式（如 `3537:100A`）下厂商通道不回帧，退回 `Windows.Gaming.Input`；原生 XGIP 身份（`3537:1004`）下系统没有该厂商集合，只能拿 Windows 每 10% 一档的读数（标注为估算，与 GameSir Nexus 最多差一档）；两者都拿不到可信电量时显示「电量未知」，不会编造 100%。
 - **Steam Controller**：只支持 2025 款（有线 / 接收器）和 2015 款接收器；蓝牙模式不支持。2015 款没有充电状态。
 - XInput 只有四档，且个别第三方接收器可能一直返回「满」这种占位值；显示为 `≈` 时请当作粗略参考。
+- 原生 XGIP 身份下的 Xbox 协议手柄（如 `3537:1004`）Windows 只给 10% 粒度，和厂商软件读数最多差一档，无法做到逐个百分点一致。
 - 罗技多设备是按接收器槽位发现的：每轮（60 秒）都会扫一遍空槽位，设备醒来或新配对后最多约一分钟出现；USB 拔插会立即触发刷新。
 - tooltip 受 Windows 127 字符限制，设备名很长时可能被截断。
 - 诊断命令（`--probe` / `--devices` / `--dump` / `--menu-dump`）会临时挂到父进程控制台；从没有控制台的宿主（如某些编辑器任务）运行时请把输出重定向到文件。

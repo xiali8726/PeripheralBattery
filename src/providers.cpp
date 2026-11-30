@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <map>
 #include <string>
@@ -771,7 +772,19 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         return;
     }
 
-    std::map<std::wstring, int> sequence; // 同型号多台时用序号区分 id
+    // 同一台手柄切换模式时会同时出现两条同名记录：一条来自旧模式的快照
+    // （拿不到电量），一条是真读数。先按"厂商 + 显示名"合并，**优先保留读到
+    // 电量、且不是粗估的那条**，避免快照把真读数挤掉。
+    struct Merged
+    {
+        uint16_t vendorId = 0;
+        std::wstring name;
+        int percent = -1;
+        bool charging = false;
+        bool approximate = false;
+    };
+
+    std::vector<Merged> merged;
     for (int index = 0; index < count; ++index)
     {
         const WgiDevice& device = readings[index];
@@ -787,12 +800,6 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
             continue;
         }
 
-        const std::wstring baseId = L"wgi:" + std::to_wstring(device.vendorId) + L":" +
-                                    std::to_wstring(device.productId);
-        const int sequenceIndex = sequence[baseId]++;
-
-        DeviceReading reading;
-        reading.id = baseId + L":" + std::to_wstring(sequenceIndex);
         std::wstring name = device.name[0] ? device.name : L"游戏手柄";
         // Windows 在 Xbox 360 兼容模式下只报通用名（"支持 Windows 的 XBOX 360 手柄"
         // 之类），对用户没有信息量，换成品牌名。
@@ -810,10 +817,56 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
                 name = L"Xbox 无线手柄";
             }
         }
-        reading.name = name;
-        reading.percent = device.percent; // -1 = 设备在，但拿不到可信电量
-        reading.charging = device.charging != 0;
+
+        // 容量值恰好是 1000 时，Windows 给的是占位满容量，百分比只是粗估，
+        // 与厂商软件（如 GameSir Nexus）会差几个百分点，标记为估算。
+        const bool approximate = (device.fullCapacity == 1000);
+
+        auto same = std::find_if(merged.begin(), merged.end(), [&](const Merged& entry) {
+            return entry.vendorId == device.vendorId && entry.name == name;
+        });
+        if (same == merged.end())
+        {
+            Merged entry;
+            entry.vendorId = device.vendorId;
+            entry.name = std::move(name);
+            entry.percent = device.percent;
+            entry.charging = device.charging != 0;
+            entry.approximate = approximate;
+            merged.push_back(std::move(entry));
+            continue;
+        }
+
+        const bool better = (same->percent < 0 && device.percent >= 0) ||
+                            (same->approximate && !approximate && device.percent >= 0);
+        if (better)
+        {
+            same->percent = device.percent;
+            same->charging = device.charging != 0;
+            same->approximate = approximate;
+        }
+        else if (device.charging)
+        {
+            same->charging = true; // 任一帧说是充电中就是充电中
+        }
+    }
+
+    // id 只按厂商 + 同厂商内序号，**不含 productId**：手柄在
+    // 3537:100A（Xbox 360 兼容）与 3537:1004（原生 XGIP）之间切换时，
+    // 编进 productId 会让列表里多出一条"GameSir 手柄"。
+    std::map<uint16_t, int> vendorSequence;
+    for (const auto& entry : merged)
+    {
+        const int sequenceIndex = vendorSequence[entry.vendorId]++;
+
+        DeviceReading reading;
+        reading.id = L"wgi:" + std::to_wstring(entry.vendorId) + L":" +
+                     std::to_wstring(sequenceIndex);
+        reading.name = entry.name;
+        reading.percent = entry.percent; // -1 = 设备在，但拿不到可信电量
+        reading.charging = entry.charging;
         reading.online = true;
+        reading.approximate = entry.approximate;
         out.push_back(std::move(reading));
     }
 }
@@ -1269,6 +1322,43 @@ void ReadXInput(std::vector<DeviceReading>& out, bool gameSirSeen)
     FreeLibrary(module);
 }
 } // namespace
+
+std::vector<std::wstring> DumpXInputBattery()
+{
+    std::vector<std::wstring> lines;
+
+    HMODULE module = LoadLibraryW(L"xinput1_4.dll");
+    if (!module)
+    {
+        module = LoadLibraryW(L"xinput1_3.dll");
+    }
+    if (!module)
+    {
+        return lines;
+    }
+
+    using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XInputBatteryInformation*);
+    const auto getBattery = reinterpret_cast<GetBatteryFn>(
+        GetProcAddress(module, "XInputGetBatteryInformation"));
+    if (getBattery)
+    {
+        for (DWORD slot = 0; slot < 4; ++slot)
+        {
+            XInputBatteryInformation info = {};
+            if (getBattery(slot, 0, &info) != ERROR_SUCCESS)
+            {
+                continue;
+            }
+            wchar_t line[256];
+            swprintf(line, 256, L"xinput slot=%u type=%u level=%u", static_cast<unsigned>(slot),
+                     static_cast<unsigned>(info.type), static_cast<unsigned>(info.level));
+            lines.push_back(line);
+        }
+    }
+
+    FreeLibrary(module);
+    return lines;
+}
 
 std::vector<DeviceReading> ReadAllDevices()
 {

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <hidsdi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -67,7 +68,7 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
         text += L"%";
         if (device.approximate && !compact)
         {
-            text += L"（四档估算）";
+            text += L"（粗略估算）";
         }
         if (device.online)
         {
@@ -451,12 +452,98 @@ int RunDump()
     for (int i = 0; i < count; ++i)
     {
         wchar_t line[512];
-        swprintf(line, 512, L"wgi vid=%04X pid=%04X pct=%d chg=%d name=%ls",
+        swprintf(line, 512, L"wgi vid=%04X pid=%04X pct=%d chg=%d full=%d name=%ls",
                  controllers[i].vendorId, controllers[i].productId, controllers[i].percent,
-                 controllers[i].charging, controllers[i].name);
+                 controllers[i].charging, controllers[i].fullCapacity, controllers[i].name);
+        WriteStdout(line);
+    }
+    for (const auto& line : DumpXInputBattery())
+    {
         WriteStdout(line);
     }
     return 0;
+}
+
+// 诊断：在 GameSir 的厂商 collection（fff0:0040）上试几种请求写法，
+// 打印原始响应，用来确认"厂商通道到底回不回帧、回的什么"。
+int RunGameSirRaw()
+{
+    SetConsoleOutputCP(CP_UTF8);
+    const auto interfaces = EnumerateHidInterfaces();
+
+    int found = 0;
+    for (const auto& iface : interfaces)
+    {
+        if (iface.vid != 0x3537 || iface.usagePage != 0xFFF0 || iface.usage != 0x0040)
+        {
+            continue;
+        }
+        ++found;
+
+        wchar_t head[300];
+        swprintf(head, 300, L"iface pid=%04X mi=%d in=%d out=%d f=%d", iface.pid,
+                 iface.interfaceNumber, iface.inputLen, iface.outputLen, iface.featureLen);
+        WriteStdout(head);
+
+        HANDLE hid = OpenHidInterface(iface.path);
+        if (hid == INVALID_HANDLE_VALUE)
+        {
+            WriteStdout(L"  open failed");
+            continue;
+        }
+
+        const auto dumpFrame = [&](const wchar_t* tag, int waitMs) {
+            std::vector<uint8_t> buffer(
+                static_cast<size_t>(iface.inputLen > 0 ? iface.inputLen : 65), 0);
+            int bytes = 0;
+            if (!HidRead(hid, buffer.data(), static_cast<int>(buffer.size()), waitMs, &bytes))
+            {
+                WriteStdout(std::wstring(L"  ") + tag + L" 超时");
+                return;
+            }
+            std::wstring hex;
+            wchar_t byte[8] = {};
+            for (int i = 0; i < bytes && i < 48; ++i)
+            {
+                swprintf(byte, 8, L"%02X ", buffer[static_cast<size_t>(i)]);
+                hex += byte;
+            }
+            WriteStdout(std::wstring(L"  ") + tag + L" len=" + std::to_wstring(bytes) + L"  " +
+                        hex);
+        };
+
+        dumpFrame(L"被动等待", 200);
+
+        // 变体 1：整帧写入（report ID 0x0F + 命令 0x0B + 补零）
+        std::vector<uint8_t> request(
+            static_cast<size_t>(iface.outputLen > 0 ? iface.outputLen : 64), 0);
+        request[0] = 0x0F;
+        request[1] = 0x0B;
+        WriteStdout(HidWrite(hid, request.data(), static_cast<int>(request.size()), 300)
+                        ? L"  写入 0F 0B 整帧：成功"
+                        : L"  写入 0F 0B 整帧：失败");
+        dumpFrame(L"整帧后", 600);
+
+        // 变体 2：只写两个字节（参考实现就是这么发的）
+        WriteStdout(HidWrite(hid, request.data(), 2, 300) ? L"  写入 0F 0B 两字节：成功"
+                                                          : L"  写入 0F 0B 两字节：失败");
+        dumpFrame(L"两字节后", 600);
+
+        // 变体 3：HidD_SetOutputReport（不带 overlapped 写入路径）
+        WriteStdout(HidD_SetOutputReport(hid, request.data() + 1,
+                                         static_cast<ULONG>(request.size() - 1))
+                        ? L"  SetOutputReport(0B)：成功"
+                        : L"  SetOutputReport(0B)：失败");
+        dumpFrame(L"SetOutputReport 后", 600);
+
+        CloseHandle(hid);
+    }
+
+    if (found == 0)
+    {
+        WriteStdout(L"未找到 fff0:0040 collection");
+    }
+    return found > 0 ? 0 : 1;
 }
 
 // 诊断：打印每个读到的设备的稳定 id（含接收器 PID 与槽位），
@@ -648,6 +735,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (argc >= 2 && wcscmp(argv[1], L"--menu-dump") == 0)
         {
             const int code = RunMenuDump();
+            LocalFree(argv);
+            return code;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--gamesir-raw") == 0)
+        {
+            const int code = RunGameSirRaw();
             LocalFree(argv);
             return code;
         }

@@ -13,8 +13,9 @@ typedef struct WgiDevice
 {
     unsigned short vendorId;
     unsigned short productId;
-    int percent;   // -1 表示设备在、但拿不到可信电量
-    int charging;  // 1 = 正在充电
+    int percent;       // -1 表示设备在、但拿不到可信电量
+    int charging;      // 1 = 正在充电
+    int fullCapacity;  // 满电容量（mWh）；Windows 常用 1000 作占位，此时百分比是粗粒度
     wchar_t name[128];
 } WgiDevice;
 
