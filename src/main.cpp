@@ -248,42 +248,25 @@ void ShowTrayMenu()
     DestroyMenu(menu);
 }
 
-bool LoadAutostartSetting()
+// 读一个 DWORD 类型的设置项；不存在或类型不符时返回 fallback。
+DWORD ReadDwordSetting(const wchar_t* name, DWORD fallback)
 {
-    DWORD value = 1;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    {
+        return fallback;
+    }
+
+    DWORD value = fallback;
     DWORD size = sizeof(value);
     DWORD type = 0;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) == ERROR_SUCCESS)
-    {
-        RegQueryValueExW(key, kAutostartValue, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size);
-        RegCloseKey(key);
-    }
-    return value != 0;
+    const LSTATUS status =
+        RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size);
+    RegCloseKey(key);
+    return (status == ERROR_SUCCESS && type == REG_DWORD) ? value : fallback;
 }
 
-// 图标样式：0=同心圆环，1=胶囊条；默认圆环。
-TrayIconStyle LoadStyleSetting()
-{
-    DWORD value = 0;
-    DWORD size = sizeof(value);
-    DWORD type = 0;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) == ERROR_SUCCESS)
-    {
-        if (RegQueryValueExW(key, kStyleValue, nullptr, &type, reinterpret_cast<LPBYTE>(&value),
-                             &size) == ERROR_SUCCESS &&
-            type == REG_DWORD && value == 1)
-        {
-            RegCloseKey(key);
-            return TrayIconStyle::Bars;
-        }
-        RegCloseKey(key);
-    }
-    return TrayIconStyle::Rings;
-}
-
-void SaveStyleSetting(TrayIconStyle style)
+void WriteDwordSetting(const wchar_t* name, DWORD value)
 {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
@@ -291,24 +274,31 @@ void SaveStyleSetting(TrayIconStyle style)
     {
         return;
     }
-    DWORD value = (style == TrayIconStyle::Bars) ? 1 : 0;
-    RegSetValueExW(key, kStyleValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
-                   sizeof(value));
+    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
     RegCloseKey(key);
+}
+
+bool LoadAutostartSetting()
+{
+    return ReadDwordSetting(kAutostartValue, 1) != 0;
+}
+
+// 图标样式：0=同心圆环，1=胶囊条；默认圆环。
+TrayIconStyle LoadStyleSetting()
+{
+    return ReadDwordSetting(kStyleValue, 0) == 1 ? TrayIconStyle::Bars : TrayIconStyle::Rings;
+}
+
+void SaveStyleSetting(TrayIconStyle style)
+{
+    WriteDwordSetting(kStyleValue, (style == TrayIconStyle::Bars) ? 1 : 0);
 }
 
 void ApplyAutostart(bool enabled)
 {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) == ERROR_SUCCESS)
-    {
-        DWORD value = enabled ? 1 : 0;
-        RegSetValueExW(key, kAutostartValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
-                       sizeof(value));
-        RegCloseKey(key);
-    }
+    WriteDwordSetting(kAutostartValue, enabled ? 1 : 0);
 
+    HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
                         nullptr) != ERROR_SUCCESS)
     {
@@ -424,7 +414,6 @@ void AttachParentConsole()
 
 int RunProbe()
 {
-    SetConsoleOutputCP(CP_UTF8);
     const auto devices = ReadAllDevices();
     if (devices.empty())
     {
@@ -440,7 +429,6 @@ int RunProbe()
 
 int RunDump()
 {
-    SetConsoleOutputCP(CP_UTF8);
     const auto interfaces = EnumerateHidInterfaces();
     WriteStdout(L"interfaces=" + std::to_wstring(interfaces.size()));
     for (const auto& iface : interfaces)
@@ -477,7 +465,6 @@ int RunDump()
 // 用于确认"读到的到底是不是预期那台设备"。
 int RunDevices()
 {
-    SetConsoleOutputCP(CP_UTF8);
     const auto devices = ReadAllDevices();
     if (devices.empty())
     {
@@ -496,7 +483,6 @@ int RunDevices()
 
 int RunMenuDump()
 {
-    SetConsoleOutputCP(CP_UTF8);
     g_devices = ReadAllDevices();
     HMENU menu = BuildTrayMenu();
     if (!menu)
@@ -512,6 +498,42 @@ int RunMenuDump()
     }
     DestroyMenu(menu);
     return 0;
+}
+
+// 命令行诊断子命令：只打印信息，不创建窗口。
+struct DiagnosticCommand
+{
+    const wchar_t* name;
+    int (*run)();
+};
+
+const DiagnosticCommand kDiagnosticCommands[] = {
+    {L"--devices", RunDevices},
+    {L"--dump", RunDump},
+    {L"--probe", RunProbe},
+    {L"--menu-dump", RunMenuDump},
+};
+
+// 返回子命令的退出码；argv[1] 不是已知子命令时返回 -1，让程序按托盘程序启动。
+int RunDiagnosticCommand(LPWSTR* argv, int argc)
+{
+    for (const auto& command : kDiagnosticCommands)
+    {
+        if (wcscmp(argv[1], command.name) == 0)
+        {
+            return command.run();
+        }
+    }
+
+    if (argc >= 3 && wcscmp(argv[1], L"--preview") == 0)
+    {
+        // 可选第三个参数指定样式：rings / bars
+        const TrayIconStyle style = (argc >= 4 && _wcsicmp(argv[3], L"bars") == 0)
+                                        ? TrayIconStyle::Bars
+                                        : TrayIconStyle::Rings;
+        return SaveIconPreview(argv[2], ReadAllDevices(), style) ? 0 : 1;
+    }
+    return -1;
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -636,45 +658,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv)
     {
-        // 诊断命令是从命令行跑的：先挂上父控制台，否则看不到任何输出。
         if (argc >= 2)
         {
+            // 诊断命令是从命令行跑的：本程序是 GUI 子系统，先挂上父控制台，
+            // 否则看不到任何输出；控制台代码页也在这里统一设成 UTF-8。
             AttachParentConsole();
-        }
-        if (argc >= 2 && wcscmp(argv[1], L"--devices") == 0)
-        {
-            const int code = RunDevices();
-            LocalFree(argv);
-            return code;
-        }
-        if (argc >= 2 && wcscmp(argv[1], L"--dump") == 0)
-        {
-            const int code = RunDump();
-            LocalFree(argv);
-            return code;
-        }
-        if (argc >= 2 && wcscmp(argv[1], L"--probe") == 0)
-        {
-            const int code = RunProbe();
-            LocalFree(argv);
-            return code;
-        }
-        if (argc >= 2 && wcscmp(argv[1], L"--menu-dump") == 0)
-        {
-            const int code = RunMenuDump();
-            LocalFree(argv);
-            return code;
-        }
-        if (argc >= 3 && wcscmp(argv[1], L"--preview") == 0)
-        {
-            // 可选第三个参数指定样式：rings / bars
-            const TrayIconStyle style =
-                (argc >= 4 && _wcsicmp(argv[3], L"bars") == 0) ? TrayIconStyle::Bars
-                                                               : TrayIconStyle::Rings;
-            const auto devices = ReadAllDevices();
-            const bool ok = SaveIconPreview(argv[2], devices, style);
-            LocalFree(argv);
-            return ok ? 0 : 1;
+            SetConsoleOutputCP(CP_UTF8);
+
+            const int code = RunDiagnosticCommand(argv, argc);
+            if (code >= 0)
+            {
+                LocalFree(argv);
+                return code;
+            }
         }
         LocalFree(argv);
     }
@@ -727,9 +723,3 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     CloseHandle(mutex);
     return static_cast<int>(message.wParam);
 }
-
-
-
-
-
-

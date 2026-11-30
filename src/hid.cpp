@@ -165,28 +165,6 @@ HANDLE OpenHidInterface(const std::wstring& path, bool writeAccess)
                        FILE_FLAG_OVERLAPPED, nullptr);
 }
 
-std::wstring HidProductString(const std::wstring& path)
-{
-    HANDLE hid = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                             OPEN_EXISTING, 0, nullptr);
-    if (hid == INVALID_HANDLE_VALUE)
-    {
-        return {};
-    }
-    wchar_t buffer[256] = {};
-    std::wstring name;
-    if (HidD_GetProductString(hid, buffer, sizeof(buffer)))
-    {
-        name = buffer;
-    }
-    CloseHandle(hid);
-    while (!name.empty() && (name.back() == L' ' || name.back() == L'\t'))
-    {
-        name.pop_back();
-    }
-    return name;
-}
-
 bool HidWrite(HANDLE hid, const void* data, int len, int timeoutMs)
 {
     if (!hid || hid == INVALID_HANDLE_VALUE || len <= 0)

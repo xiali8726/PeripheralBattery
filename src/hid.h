@@ -25,9 +25,6 @@ std::vector<HidInterfaceInfo> EnumerateHidInterfaces();
 // 失败返回 INVALID_HANDLE_VALUE。
 HANDLE OpenHidInterface(const std::wstring& path, bool writeAccess = true);
 
-// 读取接口的产品名（HidD_GetProductString）。失败返回空串。
-std::wstring HidProductString(const std::wstring& path);
-
 bool HidWrite(HANDLE hid, const void* data, int len, int timeoutMs = 300);
 bool HidRead(HANDLE hid, void* data, int len, int timeoutMs, int* bytesRead = nullptr);
 

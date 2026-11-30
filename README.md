@@ -1,4 +1,4 @@
-﻿# PeripheralBattery
+# PeripheralBattery
 
 Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需要安装 G HUB / ATK / Steam 等官方软件在后台常驻**。
 

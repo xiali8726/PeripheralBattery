@@ -1,4 +1,4 @@
-﻿#include "providers.h"
+#include "providers.h"
 #include "hid.h"
 #include "wgi.h"
 
@@ -535,6 +535,7 @@ void ReadAtk(std::vector<DeviceReading>& out)
                              return aVendor && !bVendor;
                          });
 
+        bool found = false;
         for (const auto& iface : candidates)
         {
             if (iface.usagePage == 0x0000)
@@ -556,10 +557,11 @@ void ReadAtk(std::vector<DeviceReading>& out)
             reading.online = true;
             reading.wired = target.wired;
             out.push_back(std::move(reading));
+            found = true;
             break;
         }
 
-        if (!out.empty() && out.back().id.rfind(L"atk:", 0) == 0)
+        if (found)
         {
             break; // 已从 2.4G 接收器读到，不再查有线
         }
@@ -597,6 +599,26 @@ bool HasXboxClassDevice()
     SetupDiDestroyDeviceInfoList(set);
     return found;
 }
+// 手柄显示名：Windows 对微软自家手柄（0x045E）只报英文通用名，换成中文；
+// 其它品牌的显示名原样用。
+std::wstring WgiDisplayName(const WgiDevice& device)
+{
+    std::wstring name = device.name[0] ? device.name : L"游戏手柄";
+    if (device.vendorId != 0x045E)
+    {
+        return name;
+    }
+
+    std::wstring lowered = name;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(), towlower);
+    if (lowered.find(L"xbox") != std::wstring::npos ||
+        lowered.find(L"手柄") != std::wstring::npos)
+    {
+        return L"Xbox 无线手柄";
+    }
+    return name;
+}
+
 void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
 {
     // WinRT 只认 Xbox 协议手柄。没有 Xbox 类设备时不必等它填充列表（那要
@@ -634,7 +656,6 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
         std::wstring name;
         int percent = -1;
         bool charging = false;
-        bool approximate = false;
         bool atLeast = false;
     };
 
@@ -649,15 +670,7 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
             continue;
         }
 
-        std::wstring name = device.name[0] ? device.name : L"游戏手柄";
-        // Windows 对微软自家手柄报英文名，换成中文；其它品牌的显示名原样用。
-        std::wstring lowered = name;
-        std::transform(lowered.begin(), lowered.end(), lowered.begin(), towlower);
-        if (device.vendorId == 0x045E && (lowered.find(L"xbox") != std::wstring::npos ||
-                                          lowered.find(L"手柄") != std::wstring::npos))
-        {
-            name = L"Xbox 无线手柄";
-        }
+        std::wstring name = WgiDisplayName(device);
 
         // 容量值恰好是 1000 时，Windows 给的是占位满容量，剩余容量按 10% 一档
         // 取整（400 = 40~49%），所以这个百分比是下界，不是精确值。
@@ -678,14 +691,13 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
             continue;
         }
 
-        const bool coarse = (same->approximate || same->atLeast);
+        // 能读到电量 > 读不到；精确值 > 下界。
         const bool better = (same->percent < 0 && device.percent >= 0) ||
-                            (coarse && !atLeast && device.percent >= 0);
+                            (same->atLeast && !atLeast && device.percent >= 0);
         if (better)
         {
             same->percent = device.percent;
             same->charging = device.charging != 0;
-            same->approximate = false;
             same->atLeast = atLeast;
         }
         else if (device.charging)
@@ -708,7 +720,6 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
         reading.percent = entry.percent; // -1 = 设备在，但拿不到可信电量
         reading.charging = entry.charging;
         reading.online = true;
-        reading.approximate = entry.approximate;
         reading.atLeast = entry.atLeast;
         out.push_back(std::move(reading));
     }
@@ -1115,34 +1126,69 @@ struct XInputBatteryInformation
     BYTE level;
 };
 
+// XInput 电池查询的动态加载（xinput1_4 → xinput1_3）。
+// ReadXInput 与 --dump 诊断共用，避免两处各写一遍加载逻辑。
+class XInputApi
+{
+public:
+    XInputApi() = default;
+    XInputApi(const XInputApi&) = delete;
+    XInputApi& operator=(const XInputApi&) = delete;
+
+    ~XInputApi()
+    {
+        if (module_)
+        {
+            FreeLibrary(module_);
+        }
+    }
+
+    bool Load()
+    {
+        module_ = LoadLibraryW(L"xinput1_4.dll");
+        if (!module_)
+        {
+            module_ = LoadLibraryW(L"xinput1_3.dll");
+        }
+        if (!module_)
+        {
+            return false;
+        }
+        getBattery_ = reinterpret_cast<GetBatteryFn>(
+            GetProcAddress(module_, "XInputGetBatteryInformation"));
+        return getBattery_ != nullptr;
+    }
+
+    // 查询某个槽位的电池信息；槽位没有手柄 / 查询失败都返回 false。
+    bool Query(DWORD slot, XInputBatteryInformation& info) const
+    {
+        info = {};
+        return getBattery_ != nullptr &&
+               getBattery_(slot, 0 /* BATTERY_DEVTYPE_GAMEPAD */, &info) == ERROR_SUCCESS;
+    }
+
+private:
+    using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XInputBatteryInformation*);
+
+    HMODULE module_ = nullptr;
+    GetBatteryFn getBattery_ = nullptr;
+};
+
 // WGI 也拿不到电池报告时的最后兜底：XInput 只有四档
 // （空 / 低 / 中 / 满），因此标记为近似值。
 void ReadXInput(std::vector<DeviceReading>& out)
 {
-    HMODULE module = LoadLibraryW(L"xinput1_4.dll");
-    if (!module)
+    XInputApi api;
+    if (!api.Load())
     {
-        module = LoadLibraryW(L"xinput1_3.dll");
-    }
-    if (!module)
-    {
-        return;
-    }
-
-    using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XInputBatteryInformation*);
-    const auto getBattery = reinterpret_cast<GetBatteryFn>(
-        GetProcAddress(module, "XInputGetBatteryInformation"));
-    if (!getBattery)
-    {
-        FreeLibrary(module);
         return;
     }
 
     static const int kLevelPercent[4] = {5, 20, 55, 100};
     for (DWORD slot = 0; slot < 4; ++slot)
     {
-        XInputBatteryInformation info = {};
-        if (getBattery(slot, 0 /* BATTERY_DEVTYPE_GAMEPAD */, &info) != ERROR_SUCCESS)
+        XInputBatteryInformation info;
+        if (!api.Query(slot, info))
         {
             continue;
         }
@@ -1161,8 +1207,6 @@ void ReadXInput(std::vector<DeviceReading>& out)
         reading.approximate = true;
         out.push_back(std::move(reading));
     }
-
-    FreeLibrary(module);
 }
 } // namespace
 
@@ -1170,36 +1214,25 @@ std::vector<std::wstring> DumpXInputBattery()
 {
     std::vector<std::wstring> lines;
 
-    HMODULE module = LoadLibraryW(L"xinput1_4.dll");
-    if (!module)
-    {
-        module = LoadLibraryW(L"xinput1_3.dll");
-    }
-    if (!module)
+    XInputApi api;
+    if (!api.Load())
     {
         return lines;
     }
 
-    using GetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, XInputBatteryInformation*);
-    const auto getBattery = reinterpret_cast<GetBatteryFn>(
-        GetProcAddress(module, "XInputGetBatteryInformation"));
-    if (getBattery)
+    for (DWORD slot = 0; slot < 4; ++slot)
     {
-        for (DWORD slot = 0; slot < 4; ++slot)
+        XInputBatteryInformation info;
+        if (!api.Query(slot, info))
         {
-            XInputBatteryInformation info = {};
-            if (getBattery(slot, 0, &info) != ERROR_SUCCESS)
-            {
-                continue;
-            }
-            wchar_t line[256];
-            swprintf(line, 256, L"xinput slot=%u type=%u level=%u", static_cast<unsigned>(slot),
-                     static_cast<unsigned>(info.type), static_cast<unsigned>(info.level));
-            lines.push_back(line);
+            continue;
         }
+        wchar_t line[256];
+        swprintf(line, 256, L"xinput slot=%u type=%u level=%u", static_cast<unsigned>(slot),
+                 static_cast<unsigned>(info.type), static_cast<unsigned>(info.level));
+        lines.push_back(line);
     }
 
-    FreeLibrary(module);
     return lines;
 }
 
@@ -1227,12 +1260,3 @@ std::vector<DeviceReading> ReadAllDevices()
     }
     return devices;
 }
-
-
-
-
-
-
-
-
-
