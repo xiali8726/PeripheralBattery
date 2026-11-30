@@ -56,13 +56,21 @@ std::wstring FormatDevice(const DeviceReading& device, bool compact)
 {
     std::wstring text = device.name;
     text += compact ? L" " : L"    ";
-    if (device.online && device.percent >= 0)
+    if (device.percent >= 0)
     {
         text += std::to_wstring(device.percent);
         text += L"%";
-        if (device.charging)
+        if (device.online)
         {
-            text += compact ? L"(充电)" : L"（充电中）";
+            if (device.charging)
+            {
+                text += compact ? L"(充电)" : L"（充电中）";
+            }
+        }
+        else
+        {
+            // 设备休眠：数值是上一次读到的，标注清楚避免误读
+            text += compact ? L"(休眠)" : L"（休眠，上次读数）";
         }
     }
     else
@@ -276,6 +284,9 @@ void ApplyAutostart(bool enabled)
 
 void MergeReadings(std::vector<DeviceReading>&& incoming)
 {
+    // 超过这么多轮（× 60 秒）读不到，才认为设备真的不在了、放弃保留数值。
+    constexpr int kKeepMissingPolls = 15;
+
     for (auto& device : g_devices)
     {
         const auto found =
@@ -285,12 +296,19 @@ void MergeReadings(std::vector<DeviceReading>&& incoming)
         if (found != incoming.end())
         {
             device = *found;
+            device.missingPolls = 0;
         }
         else
         {
+            // 鼠标/键盘休眠时读不到，但电量不会突变：先保留上次数值并标注"休眠"，
+            // 连续 15 轮都读不到才真正回落为离线。
             device.online = false;
-            device.percent = -1;
             device.charging = false;
+            ++device.missingPolls;
+            if (device.missingPolls > kKeepMissingPolls)
+            {
+                device.percent = -1;
+            }
         }
     }
 
@@ -302,6 +320,7 @@ void MergeReadings(std::vector<DeviceReading>&& incoming)
             });
         if (exists == g_devices.end())
         {
+            device.missingPolls = 0;
             g_devices.push_back(device);
         }
     }
@@ -347,6 +366,27 @@ int RunDump()
         swprintf(line, 512, L"vid=%04X pid=%04X mi=%d up=%04X u=%04X in=%d out=%d f=%d",
                  iface.vid, iface.pid, iface.interfaceNumber, iface.usagePage, iface.usage,
                  iface.inputLen, iface.outputLen, iface.featureLen);
+        WriteStdout(line);
+    }
+    return 0;
+}
+
+// 诊断：打印每个读到的设备的稳定 id（含接收器 PID 与槽位），
+// 用于确认"读到的到底是不是预期那台设备"。
+int RunDevices()
+{
+    SetConsoleOutputCP(CP_UTF8);
+    const auto devices = ReadAllDevices();
+    if (devices.empty())
+    {
+        WriteStdout(L"(no devices)");
+        return 1;
+    }
+    for (const auto& device : devices)
+    {
+        wchar_t line[512];
+        swprintf(line, 512, L"id=%-20ls pct=%3d online=%d charging=%d name=%ls", device.id.c_str(),
+                 device.percent, device.online ? 1 : 0, device.charging ? 1 : 0, device.name.c_str());
         WriteStdout(line);
     }
     return 0;
@@ -494,6 +534,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv)
     {
+        if (argc >= 2 && wcscmp(argv[1], L"--devices") == 0)
+        {
+            const int code = RunDevices();
+            LocalFree(argv);
+            return code;
+        }
         if (argc >= 2 && wcscmp(argv[1], L"--dump") == 0)
         {
             const int code = RunDump();
@@ -574,6 +620,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     CloseHandle(mutex);
     return static_cast<int>(message.wParam);
 }
+
+
 
 
 

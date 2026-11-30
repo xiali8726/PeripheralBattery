@@ -1,4 +1,4 @@
-﻿#include "icon.h"
+#include "icon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,23 +78,29 @@ struct Image
 
 uint32_t FillColorFor(const DeviceReading& device)
 {
-    if (!device.online || device.percent < 0)
+    if (device.percent < 0)
     {
         return kOffline;
     }
-    if (device.charging)
+
+    // 休眠时保留上次数值，但用半透明表示"不是刚读到的"
+    const int alpha = device.online ? 255 : 96;
+
+    uint32_t base;
+    if (!device.online)
     {
-        return kCharging;
+        // 休眠时不再用充电态（充电状态也过期了），按电量取色
+        base = (device.percent < 20) ? kRed : ((device.percent < 50) ? kAmber : kGreen);
     }
-    if (device.percent < 20)
+    else if (device.charging)
     {
-        return kRed;
+        base = kCharging;
     }
-    if (device.percent < 50)
+    else
     {
-        return kAmber;
+        base = (device.percent < 20) ? kRed : ((device.percent < 50) ? kAmber : kGreen);
     }
-    return kGreen;
+    return (base & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha) << 24);
 }
 
 struct RingSpec

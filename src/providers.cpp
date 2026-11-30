@@ -30,11 +30,11 @@ bool LogiCommand(HANDLE writer, HANDLE reader, const uint8_t request[7], uint8_t
         return false;
     }
 
-    const ULONGLONG deadline = GetTickCount64() + 700;
+    const ULONGLONG deadline = GetTickCount64() + 300;
     while (GetTickCount64() < deadline)
     {
         int bytes = 0;
-        if (!HidRead(reader, response, 20, 120, &bytes) || bytes < 4)
+        if (!HidRead(reader, response, 20, 90, &bytes) || bytes < 4)
         {
             continue;
         }
@@ -125,6 +125,20 @@ std::wstring QueryDeviceName(HANDLE writer, HANDLE reader, uint8_t device)
     return name;
 }
 
+// 0x1004 的离散档位（设备只报档位、或百分比明显失真时使用）。
+// 返回 -1 表示该档位不在已知范围。
+int PercentFromLevel(int level)
+{
+    switch (level)
+    {
+    case 8: return 90;
+    case 4: return 50;
+    case 2: return 20;
+    case 1: return 5;
+    default: return -1;
+    }
+}
+
 int PercentFromVoltage(int millivolts)
 {
     struct Point
@@ -155,6 +169,40 @@ int PercentFromVoltage(int millivolts)
     return 0;
 }
 
+// 读一次 0x1004 Unified Battery 的 GetStatus，解析成百分比。
+bool ReadUnifiedBattery(HANDLE writer, HANDLE reader, uint8_t device, int feature, int& percent,
+                        bool& charging)
+{
+    uint8_t request[7];
+    BuildRequest(request, device, static_cast<uint8_t>(feature), 0x01);
+    uint8_t response[20] = {};
+    if (!LogiCommand(writer, reader, request, response))
+    {
+        return false;
+    }
+
+    int value = response[4];
+    const int levelPercent = PercentFromLevel(response[5]);
+    if (value == 0)
+    {
+        // 设备只上报档位、不上报百分比
+        value = (levelPercent >= 0) ? levelPercent : 0;
+    }
+    else if (levelPercent >= 0 && std::abs(value - levelPercent) >= 40)
+    {
+        // 百分比与离散档位严重矛盾（如满电档 8 却报 15%），以档位为准
+        value = levelPercent;
+    }
+
+    if (value < 0 || value > 100)
+    {
+        return false;
+    }
+    percent = value;
+    charging = response[6] >= 1 && response[6] <= 4;
+    return true;
+}
+
 bool ReadLogiBattery(HANDLE writer, HANDLE reader, uint8_t device, int& percent, bool& charging)
 {
     // 优先 0x1004 Unified Battery（精确百分比），其次 0x1000 Battery Status，
@@ -162,30 +210,28 @@ bool ReadLogiBattery(HANDLE writer, HANDLE reader, uint8_t device, int& percent,
     int feature = FindFeature(writer, reader, device, 0x1004);
     if (feature > 0)
     {
-        uint8_t request[7];
-        BuildRequest(request, device, static_cast<uint8_t>(feature), 0x01);
-        uint8_t response[20] = {};
-        if (LogiCommand(writer, reader, request, response))
+        // 设备休眠后前几次读到的百分比并不可信（实测 91% 的鼠标会报出 15 / 17 / 71）。
+        // 连续读到两次接近的值才采用；否则本轮视为"设备未就绪"，交给上层显示离线。
+        int previous = -1;
+        for (int attempt = 0; attempt < 3; ++attempt)
         {
-            int value = response[4];
-            if (value == 0)
+            int value = -1;
+            bool isCharging = false;
+            if (!ReadUnifiedBattery(writer, reader, device, feature, value, isCharging))
             {
-                switch (response[5])
-                {
-                case 8: value = 90; break;
-                case 4: value = 50; break;
-                case 2: value = 20; break;
-                case 1: value = 5; break;
-                default: value = 0; break;
-                }
+                // 完全没响应：设备在睡，继续重试只会白等，直接放弃本轮。
+                break;
             }
-            if (value >= 0 && value <= 100)
+            if (previous >= 0 && std::abs(value - previous) <= 3)
             {
                 percent = value;
-                charging = response[6] >= 1 && response[6] <= 4;
+                charging = isCharging;
                 return true;
             }
+            previous = value;
+            Sleep(80);
         }
+        return false;
     }
 
     feature = FindFeature(writer, reader, device, 0x1000);
@@ -265,27 +311,79 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             continue;
         }
 
-        for (uint8_t device = 1; device <= 3; ++device)
+        // 每轮都重新扫描 3 个槽位代价很高：设备休眠时每次查询都要等到超时。
+        // 缓存"上次成功的槽位 + 设备名"，之后只探这一个；没有设备的接收器
+        // 也缓存下来，每 3 轮才重新扫一次。
+        struct ReceiverCache
         {
-            int percent = -1;
-            bool charging = false;
-            if (!ReadLogiBattery(writer, reader, device, percent, charging))
-            {
-                continue;
-            }
+            uint8_t slot = 0;      // 0 表示还没成功过
+            std::wstring name;
+            int emptyScans = 0;    // 连续扫描无果的次数
+        };
+        static std::map<std::wstring, ReceiverCache> s_cache;
+        ReceiverCache& cache = s_cache[paths.writer];
 
+        const auto appendReading = [&](uint8_t device, const std::wstring& name, int percent,
+                                       bool charging) {
             DeviceReading reading;
             reading.id = L"logi:" + std::to_wstring(pid) + L":" + std::to_wstring(device);
-            reading.name = QueryDeviceName(writer, reader, device);
-            if (reading.name.empty())
-            {
-                reading.name = L"罗技无线设备";
-            }
+            reading.name = name.empty() ? L"罗技无线设备" : name;
             reading.percent = percent;
             reading.charging = charging;
             reading.online = true;
             out.push_back(std::move(reading));
-            break; // 一个接收器只对应一只鼠标
+        };
+
+        int percent = -1;
+        bool charging = false;
+
+        if (cache.slot != 0)
+        {
+            // 已知槽位：只探它。失败就是设备休眠/不在，不必回头全量扫描。
+            if (ReadLogiBattery(writer, reader, cache.slot, percent, charging))
+            {
+                appendReading(cache.slot, cache.name, percent, charging);
+            }
+            CloseHandle(writer);
+            CloseHandle(reader);
+            continue;
+        }
+
+        // 还没成功过：偶尔才全量扫描，避免空接收器每轮都拖慢刷新
+        if (cache.emptyScans >= 3)
+        {
+            CloseHandle(writer);
+            CloseHandle(reader);
+            cache.emptyScans = 2; // 保持"每 3 轮扫一次"的节奏
+            continue;
+        }
+
+        bool found = false;
+        for (uint8_t device = 1; device <= 3 && !found; ++device)
+        {
+            // 设备名查询兼作"槽位上有没有设备"的探测：没有响应就跳过，
+            // 不再对空槽位逐个尝试电量 Feature（每个都要等满超时）。
+            cache.name = QueryDeviceName(writer, reader, device);
+            if (cache.name.empty())
+            {
+                continue;
+            }
+
+            if (!ReadLogiBattery(writer, reader, device, percent, charging))
+            {
+                cache.name.clear();
+                continue;
+            }
+
+            cache.slot = device;
+            cache.emptyScans = 0;
+            appendReading(device, cache.name, percent, charging);
+            found = true;
+        }
+
+        if (!found)
+        {
+            ++cache.emptyScans;
         }
 
         CloseHandle(writer);
@@ -419,6 +517,10 @@ std::vector<DeviceReading> ReadAllDevices()
     ReadAtk(devices);
     return devices;
 }
+
+
+
+
 
 
 
