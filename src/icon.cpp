@@ -1,4 +1,4 @@
-#include "icon.h"
+﻿#include "icon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +18,9 @@ constexpr uint32_t kOffline = 0xFF8A8A8A;
 
 // 未填充部分的暗轨道（半透明，压深色任务栏背景）
 constexpr uint32_t kTrack = 0x662E2E2E;
+
+// 进度条样式统一用白色：内外一致，不随电量变色。
+constexpr uint32_t kBarWhite = 0xFFFFFFFF;
 
 constexpr int kMaxRings = 3;
 constexpr int kSuperSample = 4; // 4x 超采样后盒式降采样，得到抗锯齿
@@ -209,8 +212,112 @@ Image Downsample(const Image& source, int size, int factor)
     return output;
 }
 
-Image Render(int size, const std::vector<DeviceReading>& devices)
+// 进度条样式：统一白色，去掉电池式正极凸起。
+// 描边与已填充部分都是纯白；未填充的内腔用半透明白，
+// 这样既能表达百分比，又保持"内外统一白色"的观感。
+void DrawBar(Image& image, float left, float top, float right, float bottom, float percent,
+             uint32_t color)
 {
+    // 描边宽度：16 单位坐标下约 1px，缩放到实际尺寸后再取整
+    const float stroke = std::max(1.0f, (right - left) / 11.0f);
+
+    const int x0 = static_cast<int>(std::floor(left - 1.0f));
+    const int x1 = static_cast<int>(std::ceil(right + 1.0f));
+    const int y0 = static_cast<int>(std::floor(top - 1.0f));
+    const int y1 = static_cast<int>(std::ceil(bottom + 1.0f));
+
+    const float innerLeft = left + stroke;
+    const float innerRight = right - stroke;
+    const float innerTop = top + stroke;
+    const float innerBottom = bottom - stroke;
+    const float fillRight = innerLeft + (innerRight - innerLeft) * std::clamp(percent, 0.0f, 1.0f);
+
+    const int baseAlpha = (color >> 24) & 0xFF;
+    const int dimAlpha = baseAlpha * 55 / 100; // 未填充内腔：约 55% 不透明度
+
+    for (int y = y0; y <= y1; ++y)
+    {
+        for (int x = x0; x <= x1; ++x)
+        {
+            const float px = static_cast<float>(x) + 0.5f;
+            const float py = static_cast<float>(y) + 0.5f;
+
+            // 框体覆盖：外缘软边 1px，交给超采样平均
+            const float outerCoverage =
+                std::min(std::min(px - left, right - px), std::min(py - top, bottom - py)) + 0.5f;
+
+            // 内腔覆盖（用于挖空与底部）
+            const float innerCoverage =
+                std::min(std::min(px - innerLeft, innerRight - px),
+                         std::min(py - innerTop, innerBottom - py)) + 0.5f;
+
+            // 描边 = 外框 - 内腔
+            const float borderCoverage =
+                std::min(std::max(outerCoverage, 0.0f), 1.0f) -
+                std::min(std::max(innerCoverage, 0.0f), 1.0f);
+
+            // 内腔在填充宽度以内 = 实心
+            const float inner = std::min(std::max(innerCoverage, 0.0f), 1.0f);
+            const float filledCoverage = inner * std::min(std::max(fillRight - px + 0.5f, 0.0f), 1.0f);
+            const float emptyCoverage = inner - filledCoverage;
+
+            const float solidCoverage = std::max(borderCoverage, filledCoverage);
+            if (solidCoverage > 0.0f)
+            {
+                const int alpha =
+                    static_cast<int>(static_cast<float>(baseAlpha) * std::min(solidCoverage, 1.0f));
+                image.Blend(x, y, (color & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha) << 24));
+            }
+            if (emptyCoverage > 0.0f)
+            {
+                const int alpha =
+                    static_cast<int>(static_cast<float>(dimAlpha) * std::min(emptyCoverage, 1.0f));
+                image.Blend(x, y, (color & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha) << 24));
+            }
+        }
+    }
+}
+
+Image RenderBars(int size, const std::vector<DeviceReading>& devices)
+{
+    Image big(size * kSuperSample, size * kSuperSample);
+    const float scale = static_cast<float>(size * kSuperSample) / 16.0f;
+
+    const int count = std::min<int>(static_cast<int>(devices.size()), kMaxRings);
+    if (count <= 0)
+    {
+        return Downsample(big, size, kSuperSample);
+    }
+
+    // 竖向排布：上 5 单位是第 1 台，下 5 单位是第 2 台，第 3 台再往下；
+    // 三个时压缩到 4 单位高，仍留出 1 单位间隙。
+    const float gap = (count >= 3) ? 1.0f : 2.0f;
+    const float height = (16.0f - gap * (count - 1)) / static_cast<float>(count);
+    const float left = 1.0f;
+    const float right = 15.0f;
+
+    for (int index = 0; index < count; ++index)
+    {
+        const DeviceReading& device = devices[index];
+        const float top = index * (height + gap);
+        const float bottom = top + height;
+
+        const float percent =
+            (device.online && device.percent >= 0) ? std::clamp(device.percent, 0, 100) / 100.0f : 0.0f;
+        DrawBar(big, left * scale, top * scale, right * scale, bottom * scale, percent,
+                kBarWhite);
+    }
+
+    return Downsample(big, size, kSuperSample);
+}
+
+Image Render(int size, const std::vector<DeviceReading>& devices, TrayIconStyle style)
+{
+    if (style == TrayIconStyle::Bars)
+    {
+        return RenderBars(size, devices);
+    }
+
     Image big(size * kSuperSample, size * kSuperSample);
     const float scale = static_cast<float>(size * kSuperSample) / 16.0f;
     const float center = static_cast<float>(size * kSuperSample) / 2.0f;
@@ -270,20 +377,21 @@ HICON MakeIcon(const Image& image)
 }
 } // namespace
 
-HICON CreateBatteryTrayIcon(const std::vector<DeviceReading>& devices)
+HICON CreateBatteryTrayIcon(const std::vector<DeviceReading>& devices, TrayIconStyle style)
 {
     int size = GetSystemMetrics(SM_CXSMICON);
     if (size <= 0)
     {
         size = 16;
     }
-    return MakeIcon(Render(size, devices));
+    return MakeIcon(Render(size, devices, style));
 }
 
-bool SaveIconPreview(const std::wstring& path, const std::vector<DeviceReading>& devices)
+bool SaveIconPreview(const std::wstring& path, const std::vector<DeviceReading>& devices,
+                     TrayIconStyle style)
 {
     constexpr int kSize = 64;
-    const Image image = Render(kSize, devices);
+    const Image image = Render(kSize, devices, style);
 
     const int stride = ((kSize * 3 + 3) / 4) * 4;
     BITMAPFILEHEADER fileHeader = {};
@@ -332,3 +440,5 @@ bool SaveIconPreview(const std::wstring& path, const std::vector<DeviceReading>&
     fclose(file);
     return ok;
 }
+
+

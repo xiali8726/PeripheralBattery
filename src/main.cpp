@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -20,6 +20,7 @@ constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Ru
 constexpr wchar_t kRunValue[] = L"PeripheralBattery";
 constexpr wchar_t kSettingsKey[] = L"Software\\PeripheralBattery";
 constexpr wchar_t kAutostartValue[] = L"Autostart";
+constexpr wchar_t kStyleValue[] = L"IconStyle";
 
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT_PTR kPollTimer = 1;
@@ -30,6 +31,8 @@ constexpr UINT kPollIntervalMs = 60 * 1000;
 constexpr UINT kMenuRefresh = 1001;
 constexpr UINT kMenuAutostart = 1002;
 constexpr UINT kMenuExit = 1003;
+constexpr UINT kMenuStyleRings = 1004;
+constexpr UINT kMenuStyleBars = 1005;
 
 HINSTANCE g_instance = nullptr;
 HWND g_window = nullptr;
@@ -38,6 +41,7 @@ NOTIFYICONDATAW g_tray = {};
 BatteryService g_service;
 std::vector<DeviceReading> g_devices;
 bool g_autostart = true;
+TrayIconStyle g_style = TrayIconStyle::Rings;
 UINT g_taskbarCreated = 0;
 int g_addAttempts = 0;
 
@@ -110,6 +114,15 @@ HMENU BuildTrayMenu()
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuRefresh, L"立即刷新");
+
+    HMENU styleMenu = CreatePopupMenu();
+    AppendMenuW(styleMenu, MF_STRING, kMenuStyleRings, L"同心圆环");
+    AppendMenuW(styleMenu, MF_STRING, kMenuStyleBars, L"进度条");
+    CheckMenuRadioItem(styleMenu, kMenuStyleRings, kMenuStyleBars,
+                       g_style == TrayIconStyle::Bars ? kMenuStyleBars : kMenuStyleRings,
+                       MF_BYCOMMAND);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu), L"图标样式");
+
     AppendMenuW(menu, MF_STRING | (g_autostart ? MF_CHECKED : MF_UNCHECKED), kMenuAutostart,
                 L"开机自启");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -119,7 +132,7 @@ HMENU BuildTrayMenu()
 
 void RefreshTrayVisuals()
 {
-    HICON icon = CreateBatteryTrayIcon(g_devices);
+    HICON icon = CreateBatteryTrayIcon(g_devices, g_style);
     if (icon)
     {
         if (g_icon)
@@ -144,7 +157,7 @@ void AddTrayIcon()
 
     if (!g_icon)
     {
-        g_icon = CreateBatteryTrayIcon(g_devices);
+        g_icon = CreateBatteryTrayIcon(g_devices, g_style);
     }
     g_tray.hIcon = g_icon;
     BuildTooltip();
@@ -194,6 +207,41 @@ bool LoadAutostartSetting()
         RegCloseKey(key);
     }
     return value != 0;
+}
+
+// 图标样式：0=同心圆环，1=进度条；默认圆环。
+TrayIconStyle LoadStyleSetting()
+{
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW(key, kStyleValue, nullptr, &type, reinterpret_cast<LPBYTE>(&value),
+                             &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && value == 1)
+        {
+            RegCloseKey(key);
+            return TrayIconStyle::Bars;
+        }
+        RegCloseKey(key);
+    }
+    return TrayIconStyle::Rings;
+}
+
+void SaveStyleSetting(TrayIconStyle style)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS)
+    {
+        return;
+    }
+    DWORD value = (style == TrayIconStyle::Bars) ? 1 : 0;
+    RegSetValueExW(key, kStyleValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+                   sizeof(value));
+    RegCloseKey(key);
 }
 
 void ApplyAutostart(bool enabled)
@@ -394,6 +442,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             g_autostart = !g_autostart;
             ApplyAutostart(g_autostart);
             break;
+        case kMenuStyleRings:
+        case kMenuStyleBars:
+        {
+            const TrayIconStyle requested =
+                (LOWORD(wParam) == kMenuStyleBars) ? TrayIconStyle::Bars : TrayIconStyle::Rings;
+            if (requested != g_style)
+            {
+                g_style = requested;
+                SaveStyleSetting(g_style);
+                RefreshTrayVisuals();
+            }
+            break;
+        }
         case kMenuExit:
             DestroyWindow(window);
             break;
@@ -453,8 +514,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
         if (argc >= 3 && wcscmp(argv[1], L"--preview") == 0)
         {
+            // 可选第三个参数指定样式：rings / bars
+            const TrayIconStyle style =
+                (argc >= 4 && _wcsicmp(argv[3], L"bars") == 0) ? TrayIconStyle::Bars
+                                                               : TrayIconStyle::Rings;
             const auto devices = ReadAllDevices();
-            const bool ok = SaveIconPreview(argv[2], devices);
+            const bool ok = SaveIconPreview(argv[2], devices, style);
             LocalFree(argv);
             return ok ? 0 : 1;
         }
@@ -491,6 +556,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     g_autostart = LoadAutostartSetting();
+    g_style = LoadStyleSetting();
     ApplyAutostart(g_autostart);
 
     AddTrayIcon();
@@ -508,5 +574,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     CloseHandle(mutex);
     return static_cast<int>(message.wParam);
 }
+
+
 
 
