@@ -23,7 +23,8 @@ struct LogiPaths
     std::wstring reader;
 };
 
-bool LogiCommand(HANDLE writer, HANDLE reader, const uint8_t request[7], uint8_t response[20])
+bool LogiCommand(HANDLE writer, HANDLE reader, const uint8_t request[7], uint8_t response[20],
+                 int timeoutMs = 300)
 {
     HidDrain(reader, 20);
     if (!HidWrite(writer, request, 7, 250))
@@ -31,7 +32,7 @@ bool LogiCommand(HANDLE writer, HANDLE reader, const uint8_t request[7], uint8_t
         return false;
     }
 
-    const ULONGLONG deadline = GetTickCount64() + 300;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     while (GetTickCount64() < deadline)
     {
         int bytes = 0;
@@ -68,22 +69,23 @@ void BuildRequest(uint8_t request[7], uint8_t device, uint8_t feature, uint8_t f
 }
 
 // 返回 feature index（1..255）；0 表示设备不支持该 feature。
-int FindFeature(HANDLE writer, HANDLE reader, uint8_t device, uint16_t featureId)
+int FindFeature(HANDLE writer, HANDLE reader, uint8_t device, uint16_t featureId,
+                int timeoutMs = 300)
 {
     uint8_t request[7];
     BuildRequest(request, device, 0x00, 0x00, static_cast<uint8_t>(featureId >> 8),
                  static_cast<uint8_t>(featureId & 0xFF));
     uint8_t response[20] = {};
-    if (!LogiCommand(writer, reader, request, response))
+    if (!LogiCommand(writer, reader, request, response, timeoutMs))
     {
         return 0;
     }
     return response[4];
 }
 
-std::wstring QueryDeviceName(HANDLE writer, HANDLE reader, uint8_t device)
+std::wstring QueryDeviceName(HANDLE writer, HANDLE reader, uint8_t device, int timeoutMs = 300)
 {
-    const int feature = FindFeature(writer, reader, device, 0x0005);
+    const int feature = FindFeature(writer, reader, device, 0x0005, timeoutMs);
     if (feature <= 0)
     {
         return {};
@@ -92,7 +94,7 @@ std::wstring QueryDeviceName(HANDLE writer, HANDLE reader, uint8_t device)
     uint8_t request[7];
     BuildRequest(request, device, static_cast<uint8_t>(feature), 0x00);
     uint8_t response[20] = {};
-    if (!LogiCommand(writer, reader, request, response) || response[4] == 0)
+    if (!LogiCommand(writer, reader, request, response, timeoutMs) || response[4] == 0)
     {
         return {};
     }
@@ -103,7 +105,7 @@ std::wstring QueryDeviceName(HANDLE writer, HANDLE reader, uint8_t device)
     {
         BuildRequest(request, device, static_cast<uint8_t>(feature), 0x01,
                      static_cast<uint8_t>(name.size()));
-        if (!LogiCommand(writer, reader, request, response))
+        if (!LogiCommand(writer, reader, request, response, timeoutMs))
         {
             break;
         }
@@ -309,8 +311,6 @@ void ReadLogitech(std::vector<DeviceReading>& out)
     struct ReceiverCache
     {
         std::map<uint8_t, SlotCache> slots;
-        int pollsSinceScan = 0; // 距离上次扫描新槽位过了几轮
-        int emptyScans = 0;     // 连续扫描无果的次数
     };
 
     static std::map<std::wstring, ReceiverCache> s_cache;
@@ -411,49 +411,34 @@ void ReadLogitech(std::vector<DeviceReading>& out)
             }
         }
 
-        // 新槽位：有设备时每 3 轮扫一次；空接收器扫描最贵（每个空槽位都要等满
-        // 超时），连续 3 次全空后降到每 9 轮一次。
-        const bool hasRoom = cache.slots.size() < kMaxLogiDevices;
-        const int scanInterval =
-            cache.slots.empty() ? (cache.emptyScans >= 3 ? 9 : 1) : 3;
-        if (hasRoom && ++cache.pollsSinceScan >= scanInterval)
+        // 新槽位：每轮都扫一遍。空槽位每次要等满超时（6 个槽位约 1.8 秒），
+        // 但轮询间隔是 60 秒，这点开销换来"设备醒来 / 新配对后最多一分钟就出现"，
+        // 比隔 9 分钟才扫一次更符合使用预期（否则鼠标睡醒后很久都不显示）。
+        for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
         {
-            cache.pollsSinceScan = 0;
-            bool foundNew = false;
-            for (uint8_t slot = 1; slot <= kMaxLogiDevices; ++slot)
+            if (cache.slots.count(slot) != 0)
             {
-                if (cache.slots.count(slot) != 0)
-                {
-                    continue;
-                }
-                std::wstring name = QueryDeviceName(writer, reader, slot);
-                if (name.empty())
-                {
-                    continue;
-                }
-                int percent = -1;
-                bool charging = false;
-                int accepted = -1;
-                SlotCache fresh;
-                if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
-                    !acceptReading(fresh, percent, accepted))
-                {
-                    continue;
-                }
-                fresh.name = name;
-                cache.slots.emplace(slot, std::move(fresh));
-                appendReading(slot, name, accepted, charging);
-                foundNew = true;
+                continue;
             }
-
-            if (foundNew)
+            // 空槽位探测用较短超时：60 秒一轮要扫 6 个槽位，空槽位等满 300ms
+            // 太浪费；真设备响应通常只要几毫秒，120ms 足够。
+            std::wstring name = QueryDeviceName(writer, reader, slot, 120);
+            if (name.empty())
             {
-                cache.emptyScans = 0;
+                continue;
             }
-            else
+            int percent = -1;
+            bool charging = false;
+            int accepted = -1;
+            SlotCache fresh;
+            if (!ReadLogiBattery(writer, reader, slot, percent, charging) ||
+                !acceptReading(fresh, percent, accepted))
             {
-                ++cache.emptyScans;
+                continue;
             }
+            fresh.name = name;
+            cache.slots.emplace(slot, std::move(fresh));
+            appendReading(slot, name, accepted, charging);
         }
 
         CloseHandle(writer);
