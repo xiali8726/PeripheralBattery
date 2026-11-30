@@ -28,9 +28,9 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 | --- | --- | --- | --- |
 | 罗技 G304 X LIGHTSPEED | `046D:C0A7` | HID++ 2.0，Feature `0x1004` Unified Battery | 60% |
 | ATK V75X | `320F:5088`（2.4G） | 厂商 HID 报告 `reportId=4`，命令 `00 00 1A 06` | 76% |
+| GameSir `3537:100A`（Xbox 360 兼容模式） | 有线 / 2.4G | `Windows.Gaming.Input` 的 BatteryReport | 已在本机识别到，但只报 `1000/1000` 占位，显示“电量未知” |
 | GameSir G7 Pro 8K / Cyclone 2 等 | `3537:10C5` / `10C6` 等 | 厂商集合 `FFF0:0040`，`0F 0B` → 状态帧 `0x12` | 协议来自 GameSir Connect，尚未在本机实测 |
-| GameSir Nexus 系列 / Xbox 无线手柄 | — | `Windows.Gaming.Input` 的 BatteryReport | 代码路径已在本机跑通（当前没有手柄），尚未实测读数 |
-| Steam Controller（2025） | `28DE:1302` / `1304` / `1305` | SDL Triton 协议，被动监听 `0x43` | 协议来自 SDL / 社区，尚未在本机实测 |
+| Steam Controller（2025） | `28DE:1302` / `1304` / `1305` | SDL Triton 协议，被动监听 `0x43` | 接收器上已抓到 `0x43` 电池帧（74%），有线身份尚未实测 |
 | Steam Controller（2015） | `28DE:1102` / `1142` | 被动监听 64 字节 `01 00 04` 电池帧 | 协议来自 Linux `hid-steam`，尚未在本机实测 |
 
 > 有线模式 `320F:5055` 也已纳入；2.4G 接收器读到时不会再重复显示有线条目。
@@ -64,7 +64,7 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 在 `3537` 的厂商集合 `FFF0:0040` 上发一条只读的「读取当前配置档」请求（output report `0x0F`，命令 `0x0B`），手柄回 input report `0x12`：第 35 字节充电状态（1=充电），第 36 字节电量百分比。全零状态帧会被跳过（充电座身份会先回一帧全零）。
 
 - 同型号的「有线」和「接收器」是两个 PID，但显示名相同，会合并成一条；
-- 完全不发 `0x12`、只靠 Windows.Gaming.Input 报电量的型号（例如部分 Nova / Nexus 系列），先走 WGI 精确读数，再退回 XInput 四档；
+- 手柄处于 Xbox 360 兼容模式（例如 `3537:100A`）时，厂商集合对 `0F 0B` 完全不回帧，此时退回 Windows.Gaming.Input；
 - 手柄不在当前配置文件上时也能读，请求是只读的。
 
 ### Steam Controller
@@ -198,10 +198,10 @@ output report 0x0F，载荷 0x0B（其余补 0）
 
 不少 Xbox 授权手柄（GameSir Nexus 系列等）没有可用的厂商 HID 电量通道，电量由 Windows 的 Xbox 协议栈给出。程序枚举 `Windows.Gaming.Input.RawGameController`：
 
-- 有线手柄常见的 `1000/1000` 占位会跳过；有真实容量值的（例如充电中的手柄）仍采用；
 - 通过 `IGameControllerBatteryInfo::TryGetBatteryReport()` 取剩余 / 满电容量算百分比，充电状态取 `BatteryStatus`；
-- 名字优先用 `IRawGameController2::DisplayName`（例如 `GameSir G7 Pro 8K`）；
-- GameSir Nova 2 Lite（`3537:1098`）已知会报 `1000/1000` 的假满值，会拒绝该报告。
+- 名字优先用 `IRawGameController2::DisplayName`；Windows 只报通用名（`支持 Windows 的 XBOX 360 手柄`）时换成品牌名；
+- **`1000/1000` 的容量值一律当作占位值**：它既可能是 `3537:1098` 那种假满值（实测真实 69%），也可能是真满电，无法区分，因此这台设备会显示为「电量未知」而不是一个可能错的 100%。设备本身仍会出现在菜单和图标里（灰色空心环）。
+- WinRT 的手柄列表是**异步填充**的：首次调用时常常是空的，而且那个空容器会一直是空的，必须重新 `get_RawGameControllers()` 才能拿到填充后的新容器。`WgiReadBatteriesWait()` 每 200ms 重取一次；没有 Xbox 类设备在场时只等 200ms，避免白等。
 
 这部分用 C 写在 `src/wgi.c`：MinGW 的 WinRT ABI 头在 C++ 模式下有 `IReference<boolean>` / `IReference<BYTE>` 重复定义问题，只能单独按 C 编译。`WgiReadBatteries()` 通过 `combase.dll` 动态加载 WinRT 入口，不新增链接依赖。
 
@@ -276,11 +276,12 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 
 - 需要 2.4G 接收器插在电脑上；设备深度休眠时读不到，会显示上次读数并标注“休眠”。
 - 罗技老型号若只有 `0x1001` 电压，百分比是按曲线估算，不是设备精确上报。
-- **GameSir**：带 `FFF0:0040` 厂商状态通道的型号（G7 Pro 8K、Cyclone 2 等）走厂商协议；GameSir Nexus 系列走 `Windows.Gaming.Input`（精确百分比）；两条通道都读不到时才是 XInput 四档估算。有线手柄的 `1000/1000` 占位会被跳过。
+- **GameSir**：带 `FFF0:0040` 厂商状态通道的型号（G7 Pro 8K、Cyclone 2 等）走厂商协议；Xbox 360 兼容模式（如 `3537:100A`）下厂商通道不回帧，退回 `Windows.Gaming.Input`；两者都拿不到可信电量时显示「电量未知」，不会编造 100%。
 - **Steam Controller**：只支持 2025 款（有线 / 接收器）和 2015 款接收器；蓝牙模式不支持。2015 款没有充电状态。
 - XInput 只有四档，且个别第三方接收器可能一直返回「满」这种占位值；显示为 `≈` 时请当作粗略参考。
 - 罗技多设备是按接收器槽位发现的：每轮（60 秒）都会扫一遍空槽位，设备醒来或新配对后最多约一分钟出现；USB 拔插会立即触发刷新。
 - tooltip 受 Windows 127 字符限制，设备名很长时可能被截断。
+- 诊断命令（`--probe` / `--devices` / `--dump` / `--menu-dump`）会临时挂到父进程控制台；从没有控制台的宿主（如某些编辑器任务）运行时请把输出重定向到文件。
 - 仅支持 Windows 10/11 x64。
 - 不支持蓝牙 LE 设备的通用电量读取（Steam Controller 的蓝牙模式除外）。
 

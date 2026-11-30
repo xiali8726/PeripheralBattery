@@ -136,9 +136,12 @@ RingSpec RingGeometry(int count, int index)
 }
 
 // 画一环：从 12 点方向顺时针填充；未填充部分画暗轨道。
+// percent < 0 表示"设备在但电量未知"：整环画灰色空心（不填充），
+// 否则这种设备在 16px 图标上和一个暗轨道几乎没区别，用户看不出它存在。
 void DrawRing(Image& image, float centerX, float centerY, const RingSpec& geometry, uint32_t fill,
               float percent)
 {
+    const bool unknown = percent < 0.0f;
     const int left = static_cast<int>(std::floor(centerX - geometry.outerRadius - 1.0f));
     const int right = static_cast<int>(std::ceil(centerX + geometry.outerRadius + 1.0f));
     const int top = static_cast<int>(std::floor(centerY - geometry.outerRadius - 1.0f));
@@ -160,14 +163,22 @@ void DrawRing(Image& image, float centerX, float centerY, const RingSpec& geomet
                 continue;
             }
 
-            // 角度：12 点方向为 0，顺时针归一化到 [0,1)
-            float angle = std::atan2(dx, -dy) / 6.28318530718f;
-            if (angle < 0.0f)
+            uint32_t color;
+            if (unknown)
             {
-                angle += 1.0f;
+                color = kOffline; // 整环灰，表示"有这台设备、电量读不到"
+            }
+            else
+            {
+                // 角度：12 点方向为 0，顺时针归一化到 [0,1)
+                float angle = std::atan2(dx, -dy) / 6.28318530718f;
+                if (angle < 0.0f)
+                {
+                    angle += 1.0f;
+                }
+                color = (angle <= percent) ? fill : kTrack;
             }
 
-            const uint32_t color = (angle <= percent) ? fill : kTrack;
             const int baseAlpha = (color >> 24) & 0xFF;
             const int alpha = static_cast<int>(static_cast<float>(baseAlpha) * std::min(coverage, 1.0f));
             image.Blend(x, y, (color & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha) << 24));
@@ -321,8 +332,10 @@ Image Render(int size, const std::vector<DeviceReading>& devices, TrayIconStyle 
         geometry.outerRadius *= scale;
         geometry.innerRadius *= scale;
 
+        // 在线但读不到电量 → -1，让 DrawRing 画灰色空心环（否则这种设备
+        // 在 16px 图标上就是个暗轨道，看不出它存在）。
         const float percent =
-            (device.online && device.percent >= 0) ? std::clamp(device.percent, 0, 100) / 100.0f : 0.0f;
+            device.percent >= 0 ? std::clamp(device.percent, 0, 100) / 100.0f : -1.0f;
         DrawRing(big, center, center, geometry, FillColorFor(device), percent);
     }
 
@@ -461,6 +474,7 @@ bool SaveIconPreview(const std::wstring& path, const std::vector<DeviceReading>&
     fclose(file);
     return ok;
 }
+
 
 
 

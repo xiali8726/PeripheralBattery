@@ -606,11 +606,13 @@ std::wstring GameSirDisplayName(uint16_t pid, const std::wstring& product)
             return model.name;
         }
     }
-    if (!product.empty())
+    // Xbox 360 兼容模式的通用产品名对用户没有信息量，直接用品牌名。
+    if (product.empty() || product.find(L"Xbox 360") != std::wstring::npos ||
+        product.find(L"XBOX 360") != std::wstring::npos)
     {
-        return product;
+        return L"GameSir 手柄";
     }
-    return L"GameSir 手柄";
+    return product;
 }
 
 bool ReadGameSirBattery(const HidInterfaceInfo& iface, int& percent, bool& charging)
@@ -715,8 +717,17 @@ void ReadGameSir(std::vector<DeviceReading>& out)
 void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSeen,
                             bool steamSeen)
 {
+    // WinRT 只认 Xbox 协议手柄。没有对应的 USB 设备时不必等它填充列表
+    // （那要白等好几秒），给个很短的窗口快速确认一下即可。
+    const auto interfaces = EnumerateHidInterfaces();
+    const bool xboxLike = std::any_of(
+        interfaces.begin(), interfaces.end(), [](const HidInterfaceInfo& iface) {
+            return iface.usagePage == 0x0001 && iface.usage == 0x0005; // 标准 gamepad 集合
+        });
+
     WgiDevice readings[8] = {};
-    const int count = WgiReadBatteries(readings, 8);
+    const int count =
+        xboxLike ? WgiReadBatteries(readings, 8) : WgiReadBatteriesWait(readings, 8, 200);
     if (count <= 0)
     {
         return;
@@ -737,10 +748,6 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         {
             continue;
         }
-        if (device.percent < 0)
-        {
-            continue;
-        }
 
         const std::wstring baseId = L"wgi:" + std::to_wstring(device.vendorId) + L":" +
                                     std::to_wstring(device.productId);
@@ -748,8 +755,25 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
 
         DeviceReading reading;
         reading.id = baseId + L":" + std::to_wstring(sequenceIndex);
-        reading.name = device.name[0] ? device.name : L"游戏手柄";
-        reading.percent = device.percent;
+        std::wstring name = device.name[0] ? device.name : L"游戏手柄";
+        // Windows 在 Xbox 360 兼容模式下只报通用名（"支持 Windows 的 XBOX 360 手柄"
+        // 之类），对用户没有信息量，换成品牌名。
+        std::wstring lowered = name;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), towlower);
+        if (lowered.find(L"xbox") != std::wstring::npos ||
+            lowered.find(L"手柄") != std::wstring::npos)
+        {
+            if (device.vendorId == kGameSirVid)
+            {
+                name = L"GameSir 手柄";
+            }
+            else if (device.vendorId == 0x045E)
+            {
+                name = L"Xbox 无线手柄";
+            }
+        }
+        reading.name = name;
+        reading.percent = device.percent; // -1 = 设备在，但拿不到可信电量
         reading.charging = device.charging != 0;
         reading.online = true;
         out.push_back(std::move(reading));
@@ -1006,7 +1030,11 @@ void ReadSteam(std::vector<DeviceReading>& out)
                 {
                     const int state = report[1];
                     const int level = report[2];
-                    if ((state == 1 || state == 2 || state == 4) && level <= 100)
+                    // 充电状态字节的取值（SDL EChargeState）：0 重置、1 放电、
+                    // 2 充电、3 电源校验（插着线时常见）、4 充满。旧代码只认
+                    // 1/2/4，接电源或充电座时整帧被丢弃 → 手柄一直显示不出来。
+                    // 只要电量在 0..100 就采用；3 只表示"在验电源"，视为未充电。
+                    if (level <= 100)
                     {
                         percent = level;
                         charging = (state == 2 || state == 4);

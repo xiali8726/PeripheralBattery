@@ -126,10 +126,17 @@ static void CopyFallbackName(WgiDevice* device)
 
 int WgiReadBatteries(WgiDevice* out, int maxCount)
 {
+    return WgiReadBatteriesWait(out, maxCount, 5000);
+}
+
+int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
+{
     __FIVectorView_1_Windows__CGaming__CInput__CRawGameController* controllers = NULL;
     UINT32 count = 0;
     UINT32 index;
     int written = 0;
+    int attempt;
+    int rounds;
 
     if (!out || maxCount <= 0 || !LoadWgi())
     {
@@ -140,9 +147,49 @@ int WgiReadBatteries(WgiDevice* out, int maxCount)
     {
         return 0;
     }
-    if (FAILED(controllers->lpVtbl->get_Size(controllers, &count)))
+
+    // WinRT 的手柄列表是异步填充的，而且**首次拿到的容器往往一直是空的**：实测
+    // 同一个空容器反复 get_Size 几分钟都不变，必须重新调用
+    // get_RawGameControllers 才能拿到填充后的新容器（这也是旧实现永远读到 0 条
+    // 的原因）。这里每 200ms 重新取一次，最多等 waitMs。
+    rounds = waitMs / 200;
+    if (rounds < 1)
     {
-        controllers->lpVtbl->Release(controllers);
+        rounds = 1;
+    }
+    if (rounds > 25)
+    {
+        rounds = 25;
+    }
+    for (attempt = 0; attempt < rounds; ++attempt)
+    {
+        if (controllers)
+        {
+            if (FAILED(controllers->lpVtbl->get_Size(controllers, &count)))
+            {
+                count = 0;
+            }
+            if (count > 0)
+            {
+                break;
+            }
+            controllers->lpVtbl->Release(controllers);
+            controllers = NULL;
+        }
+
+        Sleep(200);
+        if (FAILED(g_statics->lpVtbl->get_RawGameControllers(g_statics, &controllers)) ||
+            !controllers)
+        {
+            return 0;
+        }
+    }
+    if (!controllers || count == 0)
+    {
+        if (controllers)
+        {
+            controllers->lpVtbl->Release(controllers);
+        }
         return 0;
     }
 
@@ -211,20 +258,26 @@ int WgiReadBatteries(WgiDevice* out, int maxCount)
             batteryInfo->lpVtbl->Release(batteryInfo);
         }
 
-        // 有线手柄的电池报告常见 1000/1000 占位，没有参考价值；有真实容量值的
-        // （例如充电中的手柄）仍然采用。第三方 2.4G 接收器有时把无线手柄报成
-        // 有线，所以不能只看 IsWireless 就丢掉整条读数。
+        // 有线手柄常见的 1000/1000 占位没有参考价值，且无法和"真的满电"区分。
+        // 与其显示一个大概错误的 100%，不如让它作为"电量未知"出现——设备列表里
+        // 仍然能看到这台手柄，但不会给出假读数。GameSir Nova 2 Lite 实测
+        // 1000/1000 对应真实 69%，同理拒绝。
         if (full > 0 && remaining >= 0 && remaining <= full && status != 0)
         {
-            const int wiredPlaceholder = (!wireless && full == 1000 && remaining == 1000);
-            // 少数 GameSir Nexus 型号（如 Nova 2 Lite）会报 1000/1000 的假满值。
-            const int novaPlaceholder = (vendorId == 0x3537 && productId == 0x1098 &&
-                                         remaining == 1000 && full == 1000 && status == 1);
-            if (!wiredPlaceholder && !novaPlaceholder)
+            device.vendorId = vendorId;
+            device.productId = productId;
+            CopyFallbackName(&device);
+            ok = 1; // 先标记"设备存在"，电量下面再决定
+
+            if (remaining == 1000 && full == 1000)
+            {
+                device.percent = -1; // 占位值，不给数字
+                device.charging = 0;
+            }
+            else
             {
                 device.percent = (int)(((long long)remaining * 100 + full / 2) / full);
                 device.charging = (status == 3);
-                ok = 1;
             }
         }
 

@@ -11,6 +11,7 @@
 #include "icon.h"
 #include "providers.h"
 #include "service.h"
+#include "wgi.h"
 
 namespace
 {
@@ -374,9 +375,38 @@ void WriteStdout(const std::wstring& line)
     WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), utf8.data(), size,
                         nullptr, nullptr);
     utf8 += "\r\n";
+
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output == nullptr || output == INVALID_HANDLE_VALUE)
+    {
+        // 没有可用的 stdout（GUI 子系统 + 未重定向到文件）：退回直接写控制台。
+        // AttachParentConsole() 成功时 stdin/stdout 会被 freopen 到 CONOUT$，
+        // 这里再兜一次底，保证 fputs 也能到达屏幕。
+        fwrite(utf8.data(), 1, utf8.size(), stdout);
+        fflush(stdout);
+        return;
+    }
     DWORD written = 0;
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), utf8.data(), static_cast<DWORD>(utf8.size()), &written,
-              nullptr);
+    WriteFile(output, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+}
+
+// 本程序是 GUI 子系统（-mwindows），从 PowerShell / cmd 里跑诊断命令时
+// 不会自动获得控制台，stdout 句柄无效 → 命令看起来"什么都没输出"。
+// 这里临时挂上父进程的控制台，并重定向 stdout/stderr 到它。
+void AttachParentConsole()
+{
+    if (GetStdHandle(STD_OUTPUT_HANDLE) != nullptr &&
+        GetStdHandle(STD_OUTPUT_HANDLE) != INVALID_HANDLE_VALUE)
+    {
+        return; // 已经有可用的 stdout（例如被重定向到文件）
+    }
+    if (!AttachConsole(ATTACH_PARENT_PROCESS))
+    {
+        return;
+    }
+    FILE* stream = nullptr;
+    freopen_s(&stream, "CONOUT$", "w", stdout);
+    freopen_s(&stream, "CONOUT$", "w", stderr);
 }
 
 int RunProbe()
@@ -406,6 +436,20 @@ int RunDump()
         swprintf(line, 512, L"vid=%04X pid=%04X mi=%d up=%04X u=%04X in=%d out=%d f=%d",
                  iface.vid, iface.pid, iface.interfaceNumber, iface.usagePage, iface.usage,
                  iface.inputLen, iface.outputLen, iface.featureLen);
+        WriteStdout(line);
+    }
+
+    // 顺带打印 Windows.Gaming.Input 看到的手柄，方便判断"Xbox 协议"这条路
+    // 到底有没有拿到设备（它和 HID 枚举是两条完全不同的通道）。
+    WgiDevice controllers[8] = {};
+    const int count = WgiReadBatteries(controllers, 8);
+    WriteStdout(L"wgi_controllers=" + std::to_wstring(count));
+    for (int i = 0; i < count; ++i)
+    {
+        wchar_t line[512];
+        swprintf(line, 512, L"wgi vid=%04X pid=%04X pct=%d chg=%d name=%ls",
+                 controllers[i].vendorId, controllers[i].productId, controllers[i].percent,
+                 controllers[i].charging, controllers[i].name);
         WriteStdout(line);
     }
     return 0;
@@ -574,6 +618,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv)
     {
+        // 诊断命令是从命令行跑的：先挂上父控制台，否则看不到任何输出。
+        if (argc >= 2)
+        {
+            AttachParentConsole();
+        }
         if (argc >= 2 && wcscmp(argv[1], L"--devices") == 0)
         {
             const int code = RunDevices();
