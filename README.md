@@ -1,14 +1,13 @@
-# PeripheralBattery
+﻿# PeripheralBattery
 
-Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需要安装 G HUB / ATK / GameSir Nexus / Steam 等官方软件在后台常驻**。
+Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需要安装 G HUB / ATK / Steam 等官方软件在后台常驻**。
 
 支持的设备（同一时间可以有很多台）：
 
 - 罗技 HID++ 无线设备（一个接收器最多 6 台，鼠标 / 键盘 / 小键盘都行）；
 - ATK / VGN 键盘（2.4G 接收器或有线）；
-- GameSir 手柄（GameSir Connect 家族的厂商 HID 通道，或 GameSir Nexus / Xbox 协议的 Windows.Gaming.Input 电量报告）；
 - Steam Controller（2025 款有线 / 接收器，2015 款接收器）；
-- 其它 Xbox 协议手柄（Windows.Gaming.Input 精确百分比；读不到时用 XInput 四档兜底，标注为估算）。
+- Xbox 协议手柄（Windows.Gaming.Input 的电量报告；读不到时用 XInput 四档兜底，标注为估算）。
 
 **托盘图标只画电量最低的 3 台设备**（外环 / 最上行 = 最低），更多设备全部列在右键菜单里；悬停提示同样显示最低的 3 台并注明还有几台。
 
@@ -28,9 +27,6 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 | --- | --- | --- | --- |
 | 罗技 G304 X LIGHTSPEED | `046D:C0A7` | HID++ 2.0，Feature `0x1004` Unified Battery | 60% |
 | ATK V75X | `320F:5088`（2.4G） | 厂商 HID 报告 `reportId=4`，命令 `00 00 1A 06` | 76% |
-| GameSir G7 Pro（`3537:1004`，原生 XGIP） | 2.4G / 有线 | `Windows.Gaming.Input` 的 BatteryReport | **40%，实测通过**（Windows 每 10% 一档，见下） |
-| GameSir `3537:100A`（Xbox 360 兼容模式） | 有线 / 2.4G | `Windows.Gaming.Input` 的 BatteryReport | 只有 `1000/1000` 占位，显示“电量未知” |
-| GameSir G7 Pro 8K / Cyclone 2 等 | `3537:10C5` / `10C6` 等 | 厂商集合 `FFF0:0040`，`0F 0B` → 状态帧 `0x12` | 协议来自 GameSir Connect，尚未在本机实测 |
 | Steam Controller（2025） | `28DE:1302` / `1304` / `1305` | SDL Triton 协议，被动监听 `0x43` | 接收器上已抓到 `0x43` 电池帧（74%），有线身份尚未实测 |
 | Steam Controller（2015） | `28DE:1102` / `1142` | 被动监听 64 字节 `01 00 04` 电池帧 | 协议来自 Linux `hid-steam`，尚未在本机实测 |
 
@@ -60,15 +56,6 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 
 `ReadAtk()` 里的型号表固定了当前支持的两个 PID；同族新型号加一行 `{PID, 显示名}` 即可。
 
-### GameSir（Nexus / Connect 家族）
-
-在 `3537` 的厂商集合 `FFF0:0040` 上发一条只读的「读取当前配置档」请求（output report `0x0F`，命令 `0x0B`），手柄回 input report `0x12`：第 35 字节充电状态（1=充电），第 36 字节电量百分比。全零状态帧会被跳过（充电座身份会先回一帧全零）。
-
-- 同型号的「有线」和「接收器」是两个 PID，但显示名相同，会合并成一条；
-- 手柄处于 Xbox 360 兼容模式（`3537:100A`）时，厂商集合对 `0F 0B` 完全不回帧（整帧 / 两字节 / `HidD_SetOutputReport` 三种写法都实测过，见 `--gamesir-raw`），且 Windows 只给 `1000/1000` 占位，此时显示「电量未知」；
-- 手柄处于原生 XGIP 身份（`3537:1004`）时，系统里**没有任何 3537 的 HID 集合**（设备挂在 `XboxComposite` 类下），厂商通道无从打开，只能拿 `Windows.Gaming.Input` 的电池报告：满容量固定报 `1000`，剩余容量按 **10% 一档** 给（`400` = 40% 档）。所以它和 GameSir Nexus 的读数天然会有最多一档（约 9 个百分点）的差，例如 Nexus 显示 49% 时这里显示 40%。这种读数会标注 **≈** 与「粗略估算」，不会当成精确值；
-- 手柄在 `100A` / `1004` 之间来回切换时，两条同名记录会按「厂商 + 显示名」合并成一条（优先保留读到电量、且不是粗估的那条），id 只按厂商编号，切模式不会多出一条；
-- 手柄不在当前配置文件上时也能读，请求是只读的。
 
 ### Steam Controller
 
@@ -78,7 +65,7 @@ Windows 任务栏托盘小工具：汇总显示外设的剩余电量，**不需�
 
 ### Xbox 协议手柄（Windows.Gaming.Input / XInput）
 
-Xbox 协议手柄优先读 Windows.Gaming.Input 的电池报告（见下节）；WGI 拿不到报告时才用 `xinput1_4.dll` / `xinput1_3.dll` 的 `XInputGetBatteryInformation` 兜底。它只有空 / 低 / 中 / 满四档，换算成 5% / 20% / 55% / 100%，在菜单和提示里标注 **≈** 与「粗略估算」。有线（`BatteryType=1`）不读——有线手柄本来就没有可信电量。WGI 报告满容量恰好为 `1000`（Windows 的占位满容量，即读数只有 10% 粒度）时同样标注为估算。
+Xbox 协议手柄优先读 Windows.Gaming.Input 的电池报告（见下节）；WGI 拿不到报告时才用 `xinput1_4.dll` / `xinput1_3.dll` 的 `XInputGetBatteryInformation` 兜底。它只有空 / 低 / 中 / 满四档，换算成 5% / 20% / 55% / 100%，在菜单和提示里标注 **≈** 与「粗略估算」。有线（`BatteryType=1`）不读——有线手柄本来就没有可信电量。WGI 报告满容量恰好为 `1000`（Windows 的占位满容量，即读数只有 10% 粒度）时按「下界」显示成 `>40%`。
 
 ## 资源占用
 
@@ -168,24 +155,6 @@ payload  = 00 00 1A 06 00 ...
 
 只做只读查询，不写入设备配置。
 
-### GameSir（Nexus / Connect 家族）
-
-手柄在 `3537` 的厂商集合 `FFF0:0040` 上平时是静默的。程序发送一条只读的「读取当前配置档」请求：
-
-```
-output report 0x0F，载荷 0x0B（其余补 0）
-```
-
-手柄随即回一帧 input report `0x12`：
-
-```
-[0]=0x12, [35]=充电状态（1=充电）, [36]=电量%
-```
-
-- 全零状态帧会被跳过（充电座身份会先回一帧全零）；
-- 有线 / 接收器两个 PID 只要型号名相同就合并为一条；
-- 只发这一条请求，不改任何配置。
-
 ### Steam Controller
 
 **2025 款**：`28DE:1302`（有线，只认 `FF00:0001` 集合）或接收器 `28DE:1304` / `1305`（接口 2–5，每个接口一个手柄槽）。全程被动监听，不写入：
@@ -202,13 +171,13 @@ output report 0x0F，载荷 0x0B（其余补 0）
 
 蓝牙 `28DE:1303` 和其它 Valve 产品不支持。
 
-### Windows.Gaming.Input（GameSir Nexus 系列 / Xbox 协议手柄）
+### Windows.Gaming.Input（Xbox 协议手柄）
 
-不少 Xbox 授权手柄（GameSir Nexus 系列等）没有可用的厂商 HID 电量通道，电量由 Windows 的 Xbox 协议栈给出。程序枚举 `Windows.Gaming.Input.RawGameController`：
+不少 Xbox 授权手柄没有可用的厂商 HID 电量通道，电量由 Windows 的 Xbox 协议栈给出。程序枚举 `Windows.Gaming.Input.RawGameController`：
 
 - 通过 `IGameControllerBatteryInfo::TryGetBatteryReport()` 取剩余 / 满电容量算百分比，充电状态取 `BatteryStatus`；
-- 名字优先用 `IRawGameController2::DisplayName`；Windows 只报通用名（`支持 Windows 的 XBOX 360 手柄`）时换成品牌名；
-- **`1000/1000` 的容量值一律当作占位值**：它既可能是 `3537:1098` 那种假满值（实测真实 69%），也可能是真满电，无法区分，因此这台设备会显示为「电量未知」而不是一个可能错的 100%。设备本身仍会出现在菜单和图标里（灰色空心环）。
+- 名字优先用 `IRawGameController2::DisplayName`；只有 WinRT 给不出名字时才退回厂商名；
+- **`1000/1000` 的容量值一律当作占位值**：它既可能是某些手柄的假满值，也可能是真满电，无法区分，因此这台设备会显示为「电量未知」而不是一个可能错的 100%。设备本身仍会出现在菜单和图标里（灰色空心环）。
 - WinRT 的手柄列表是**异步填充**的：首次调用时常常是空的，而且那个空容器会一直是空的，必须重新 `get_RawGameControllers()` 才能拿到填充后的新容器。`WgiReadBatteriesWait()` 每 200ms 重取一次；没有 Xbox 类设备在场时只等 200ms，避免白等。
 
 这部分用 C 写在 `src/wgi.c`：MinGW 的 WinRT ABI 头在 C++ 模式下有 `IReference<boolean>` / `IReference<BYTE>` 重复定义问题，只能单独按 C 编译。`WgiReadBatteries()` 通过 `combase.dll` 动态加载 WinRT 入口，不新增链接依赖。
@@ -267,14 +236,11 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 # 当前读数（不创建窗口）
 .\PeripheralBattery.exe --probe
 
-# 逐设备打印 id（logi: / atk: / gamesir: / steam: / xinput:）、电量与在线状态
+# 逐设备打印 id（logi: / atk: / steam: / wgi: / xinput:）、电量与在线状态
 .\PeripheralBattery.exe --devices
 
 # 列出所有 HID 接口及其 usage page / 报告长度（含 WGI 手柄的满容量与 XInput 原始档位）
 .\PeripheralBattery.exe --dump
-
-# 在 GameSir 的 fff0:0040 集合上试三种请求写法，打印原始响应帧
-.\PeripheralBattery.exe --gamesir-raw
 
 # 导出 64x64 图标效果（BMP）
 .\PeripheralBattery.exe --preview icon.bmp
@@ -287,10 +253,10 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 
 - 需要 2.4G 接收器插在电脑上；设备深度休眠时读不到，会显示上次读数并标注“休眠”。
 - 罗技老型号若只有 `0x1001` 电压，百分比是按曲线估算，不是设备精确上报。
-- **GameSir**：带 `FFF0:0040` 厂商状态通道的型号（G7 Pro 8K、Cyclone 2 等）走厂商协议；Xbox 360 兼容模式（如 `3537:100A`）下厂商通道不回帧，退回 `Windows.Gaming.Input`；原生 XGIP 身份（`3537:1004`）下系统没有该厂商集合，只能拿 Windows 每 10% 一档的读数（标注为估算，与 GameSir Nexus 最多差一档）；两者都拿不到可信电量时显示「电量未知」，不会编造 100%。
+- **Xbox 协议手柄**：Windows 的电池报告只有 10% 粒度（满容量固定报 `1000`）时按「下界」显示成 `>40%`；读不到可信电量时显示「电量未知」，不会编造 100%。
 - **Steam Controller**：只支持 2025 款（有线 / 接收器）和 2015 款接收器；蓝牙模式不支持。2015 款没有充电状态。
 - XInput 只有四档，且个别第三方接收器可能一直返回「满」这种占位值；显示为 `≈` 时请当作粗略参考。
-- 原生 XGIP 身份下的 Xbox 协议手柄（如 `3537:1004`）Windows 只给 10% 粒度，和厂商软件读数最多差一档，无法做到逐个百分点一致。
+- Windows 对手柄的电量只有 10% 粒度，和厂商软件（如手柄官方工具）读数最多差一档，无法做到逐个百分点一致。
 - 罗技多设备是按接收器槽位发现的：每轮（60 秒）都会扫一遍空槽位，设备醒来或新配对后最多约一分钟出现；USB 拔插会立即触发刷新。
 - tooltip 受 Windows 127 字符限制，设备名很长时可能被截断。
 - 诊断命令（`--probe` / `--devices` / `--dump` / `--menu-dump`）会临时挂到父进程控制台；从没有控制台的宿主（如某些编辑器任务）运行时请把输出重定向到文件。
@@ -303,7 +269,7 @@ g++ -std=c++17 -O2 -s -municode -mwindows -DUNICODE -D_UNICODE `
 PeripheralBattery/
 ├─ src/
 │  ├─ main.cpp        # 窗口、托盘、菜单、自启、命令行诊断
-│  ├─ providers.cpp   # 罗技 HID++ / ATK / GameSir / Steam / XInput 协议
+│  ├─ providers.cpp   # 罗技 HID++ / ATK / Steam / XInput 协议
 │  ├─ wgi.c           # Windows.Gaming.Input 电量报告（WinRT，按 C 编译）
 │  ├─ hid.cpp         # HID 枚举与 overlapped 读写
 │  ├─ service.cpp     # 单后台轮询线程

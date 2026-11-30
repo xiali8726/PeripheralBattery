@@ -109,11 +109,7 @@ static void CopyName(wchar_t* destination, const wchar_t* source)
 static void CopyFallbackName(WgiDevice* device)
 {
     const wchar_t* name = L"游戏手柄";
-    if (device->vendorId == 0x3537)
-    {
-        name = L"GameSir 手柄";
-    }
-    else if (device->vendorId == 0x045E)
+    if (device->vendorId == 0x045E)
     {
         name = L"Xbox 无线手柄";
     }
@@ -272,8 +268,7 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
 
         // 有线手柄常见的 1000/1000 占位没有参考价值，且无法和"真的满电"区分。
         // 与其显示一个大概错误的 100%，不如让它作为"电量未知"出现——设备列表里
-        // 仍然能看到这台手柄，但不会给出假读数。GameSir Nova 2 Lite 实测
-        // 1000/1000 对应真实 69%，同理拒绝。
+        // 仍然能看到这台手柄，但不会给出假读数。
         if (full > 0 && remaining >= 0 && remaining <= full && status != 0)
         {
             device.vendorId = vendorId;
@@ -300,8 +295,8 @@ int WgiReadBatteriesWait(WgiDevice* out, int maxCount, int waitMs)
             device.vendorId = vendorId;
             device.productId = productId;
 
-            // 优先用手柄自己的显示名（GameSir G7 Pro 8K 等）；"HID-compliant ..."
-            // 这类系统通用名没有意义，改用厂商名。
+            // 优先用手柄自己的显示名；"HID-compliant ..." 这类系统通用名
+            // 没有意义，改用厂商名。
             if (SUCCEEDED(controller->lpVtbl->QueryInterface(
                     controller, &kIIDRawGameController2, (void**)&controller2)) &&
                 controller2)

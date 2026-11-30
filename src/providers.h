@@ -9,7 +9,8 @@ struct DeviceReading
     int percent = -1;   // -1 表示未知
     bool charging = false;
     bool online = false;
-    bool approximate = false; // 电量是粗估（XInput 四档 / Windows 占位满容量），不是精确百分比
+    bool approximate = false; // 电量是粗估（XInput 四档），不是精确百分比
+    bool atLeast = false;     // 百分比是下界：Windows 按 10% 一档给（40 = 40~49%）
     bool wired = false;       // 通过数据线直连（而非接收器 / 蓝牙）
     int missingPolls = 0; // 连续多少轮没读到（0 表示本轮在线）
 };

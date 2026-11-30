@@ -1,8 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include <wchar.h>
 
-// Windows.Gaming.Input 电量读取（Xbox 协议 / GameSir Nexus 系列手柄）。
+// Windows.Gaming.Input 电量读取（Xbox 协议手柄）。
 // 该实现用 C 编译：MinGW 的 WinRT ABI 头在 C++ 模式下有 IReference 重复定义问题。
 
 #ifdef __cplusplus

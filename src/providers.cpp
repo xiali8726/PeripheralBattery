@@ -1,4 +1,4 @@
-#include "providers.h"
+﻿#include "providers.h"
 #include "hid.h"
 #include "wgi.h"
 
@@ -565,154 +565,8 @@ void ReadAtk(std::vector<DeviceReading>& out)
         }
     }
 }
-// ---------------------------------------------------------------- GameSir（Nexus / Connect 家族）
 
-constexpr uint16_t kGameSirVid = 0x3537;
-// GameSir Connect 使用的第二个 HID collection：usage page 0xFFF0 / usage 0x0040。
-// 手柄平时不发状态帧；在它上面发一条只读的「读取当前配置档」请求
-// （report 0x0F，命令 0x0B）后，手柄才回 input report 0x12，
-// 第 35 字节为充电状态（1=充电），第 36 字节为电量百分比。
-constexpr uint16_t kGameSirUsagePage = 0xFFF0;
-constexpr uint16_t kGameSirUsage = 0x0040;
-constexpr uint8_t kGameSirRequestReportId = 0x0F;
-constexpr uint8_t kGameSirReadProfileCommand = 0x0B;
-constexpr uint8_t kGameSirStateReportId = 0x12;
-constexpr int kGameSirChargeByte = 35;
-constexpr int kGameSirLevelByte = 36;
-
-struct GameSirModel
-{
-    uint16_t pid;
-    const wchar_t* name;
-};
-
-// PID → 型号名（来自 GameSir Connect 的型号表）。同一台手柄的「有线」与「接收器」
-// 是两个不同的 PID，但显示名相同，所以可以按名字合并成一条。
-const GameSirModel kGameSirModels[] = {
-    {0x100B, L"GameSir Cyclone 2"},          {0x0575, L"GameSir Cyclone 2"},
-    {0x10B7, L"GameSir G7 Pro 8K"},          {0x10B9, L"GameSir G7 Pro 8K"},
-    {0x10CB, L"GameSir G7 Pro 8K"},          {0x10CC, L"GameSir G7 Pro 8K"},
-    {0x10CD, L"GameSir G7 Pro 8K"},          {0x10CE, L"GameSir G7 Pro 8K"},
-    {0x10C5, L"GameSir G7 Pro 8K Aimlabs"},  {0x10C6, L"GameSir G7 Pro 8K Aimlabs"},
-    {0x10C7, L"GameSir G7 Pro 8K Nioh 3"},   {0x10C8, L"GameSir G7 Pro 8K Nioh 3"},
-    {0x10C9, L"GameSir G7 Pro 8K NBA 2K"},   {0x10CA, L"GameSir G7 Pro 8K NBA 2K"},
-    {0x10FD, L"GameSir G7 Pro 8K 金苹果"},   {0x10FE, L"GameSir G7 Pro 8K 金苹果"},
-};
-
-std::wstring GameSirDisplayName(uint16_t pid, const std::wstring& product)
-{
-    for (const auto& model : kGameSirModels)
-    {
-        if (model.pid == pid)
-        {
-            return model.name;
-        }
-    }
-    // Xbox 360 兼容模式的通用产品名对用户没有信息量，直接用品牌名。
-    if (product.empty() || product.find(L"Xbox 360") != std::wstring::npos ||
-        product.find(L"XBOX 360") != std::wstring::npos)
-    {
-        return L"GameSir 手柄";
-    }
-    return product;
-}
-
-bool ReadGameSirBattery(const HidInterfaceInfo& iface, int& percent, bool& charging)
-{
-    if (iface.outputLen < 3 || iface.inputLen <= kGameSirLevelByte)
-    {
-        return false;
-    }
-
-    HANDLE hid = OpenHidInterface(iface.path);
-    if (hid == INVALID_HANDLE_VALUE)
-    {
-        return false;
-    }
-
-    std::vector<uint8_t> request(static_cast<size_t>(iface.outputLen), 0);
-    request[0] = kGameSirRequestReportId;
-    request[1] = kGameSirReadProfileCommand;
-
-    bool ok = false;
-    HidDrain(hid, iface.inputLen);
-    if (HidWrite(hid, request.data(), static_cast<int>(request.size()), 250))
-    {
-        const ULONGLONG deadline = GetTickCount64() + 1500;
-        while (GetTickCount64() < deadline)
-        {
-            std::vector<uint8_t> response(static_cast<size_t>(iface.inputLen), 0);
-            int bytes = 0;
-            if (!HidRead(hid, response.data(), static_cast<int>(response.size()), 80, &bytes))
-            {
-                continue;
-            }
-            if (bytes <= kGameSirLevelByte || response[0] != kGameSirStateReportId)
-            {
-                continue;
-            }
-
-            const int level = response[kGameSirLevelByte];
-            const int charge = response[kGameSirChargeByte];
-            if (level < 0 || level > 100)
-            {
-                continue;
-            }
-            // 充电座身份会先回一帧全零状态，跳过它等真实帧。
-            if (level == 0 && charge == 0)
-            {
-                continue;
-            }
-
-            percent = level;
-            charging = (charge == 1);
-            ok = true;
-            break;
-        }
-    }
-
-    CloseHandle(hid);
-    return ok;
-}
-
-void ReadGameSir(std::vector<DeviceReading>& out)
-{
-    const auto interfaces = EnumerateHidInterfaces();
-    std::vector<std::wstring> seen;
-
-    for (const auto& iface : interfaces)
-    {
-        if (iface.vid != kGameSirVid || iface.usagePage != kGameSirUsagePage ||
-            iface.usage != kGameSirUsage)
-        {
-            continue;
-        }
-
-        int percent = -1;
-        bool charging = false;
-        if (!ReadGameSirBattery(iface, percent, charging))
-        {
-            continue;
-        }
-
-        const std::wstring name = GameSirDisplayName(iface.pid, HidProductString(iface.path));
-        if (std::find(seen.begin(), seen.end(), name) != seen.end())
-        {
-            continue; // 同一台手柄同时以有线 / 接收器身份出现：只保留一条
-        }
-        seen.push_back(name);
-
-        DeviceReading reading;
-        reading.id = L"gamesir:" + name;
-        reading.name = name;
-        reading.percent = percent;
-        reading.charging = charging;
-        reading.online = true;
-        out.push_back(std::move(reading));
-    }
-}
-
-// ---------------------------------------------------------------- Windows.Gaming.Input（Xbox 协议 / Nexus 系列）
+// ---------------------------------------------------------------- Windows.Gaming.Input（Xbox 协议手柄）
 
 // 系统里是否存在 Xbox 类设备（XboxComposite）。
 // 原生 XGIP 身份的手柄不会暴露 0001:0005 的 HID gamepad 集合，只能靠 PnP 判断。
@@ -743,15 +597,14 @@ bool HasXboxClassDevice()
     SetupDiDestroyDeviceInfoList(set);
     return found;
 }
-void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSeen,
-                            bool steamSeen)
+void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool steamSeen)
 {
     // WinRT 只认 Xbox 协议手柄。没有 Xbox 类设备时不必等它填充列表（那要
     // 白等好几秒），给个短窗口快速确认一下即可。
     //
-    // 注意：手柄走原生 XGIP 身份（如 GameSir 的 3537:1004）时，系统里**没有**
-    // 0001:0005 的 HID gamepad 集合，不能只靠 HID 枚举判断。这里同时检查
-    // XboxComposite 类设备，否则会把真手柄误判成"没有"而错过读数。
+    // 注意：手柄走原生 XGIP 身份时，系统里**没有** 0001:0005 的 HID gamepad
+    // 集合，不能只靠 HID 枚举判断。这里同时检查 XboxComposite 类设备，
+    // 否则会把真手柄误判成"没有"而错过读数。
     const auto interfaces = EnumerateHidInterfaces();
     bool xboxLike = std::any_of(
         interfaces.begin(), interfaces.end(), [](const HidInterfaceInfo& iface) {
@@ -782,17 +635,13 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         int percent = -1;
         bool charging = false;
         bool approximate = false;
+        bool atLeast = false;
     };
 
     std::vector<Merged> merged;
     for (int index = 0; index < count; ++index)
     {
         const WgiDevice& device = readings[index];
-        // 厂商 HID 已经精读过的 GameSir（G7 Pro / Cyclone 2）不重复显示。
-        if (gameSirExactSeen && device.vendorId == kGameSirVid)
-        {
-            continue;
-        }
         // Steam 手柄由 Steam 协议单独读取，避免同一台出现两条。
         if (steamSeen && (device.vendorId == 0x28DE ||
                           std::wstring(device.name).find(L"Steam") != std::wstring::npos))
@@ -801,26 +650,18 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         }
 
         std::wstring name = device.name[0] ? device.name : L"游戏手柄";
-        // Windows 在 Xbox 360 兼容模式下只报通用名（"支持 Windows 的 XBOX 360 手柄"
-        // 之类），对用户没有信息量，换成品牌名。
+        // Windows 对微软自家手柄报英文名，换成中文；其它品牌的显示名原样用。
         std::wstring lowered = name;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(), towlower);
-        if (lowered.find(L"xbox") != std::wstring::npos ||
-            lowered.find(L"手柄") != std::wstring::npos)
+        if (device.vendorId == 0x045E && (lowered.find(L"xbox") != std::wstring::npos ||
+                                          lowered.find(L"手柄") != std::wstring::npos))
         {
-            if (device.vendorId == kGameSirVid)
-            {
-                name = L"GameSir 手柄";
-            }
-            else if (device.vendorId == 0x045E)
-            {
-                name = L"Xbox 无线手柄";
-            }
+            name = L"Xbox 无线手柄";
         }
 
-        // 容量值恰好是 1000 时，Windows 给的是占位满容量，百分比只是粗估，
-        // 与厂商软件（如 GameSir Nexus）会差几个百分点，标记为估算。
-        const bool approximate = (device.fullCapacity == 1000);
+        // 容量值恰好是 1000 时，Windows 给的是占位满容量，剩余容量按 10% 一档
+        // 取整（400 = 40~49%），所以这个百分比是下界，不是精确值。
+        const bool atLeast = (device.fullCapacity == 1000);
 
         auto same = std::find_if(merged.begin(), merged.end(), [&](const Merged& entry) {
             return entry.vendorId == device.vendorId && entry.name == name;
@@ -832,18 +673,20 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
             entry.name = std::move(name);
             entry.percent = device.percent;
             entry.charging = device.charging != 0;
-            entry.approximate = approximate;
+            entry.atLeast = atLeast;
             merged.push_back(std::move(entry));
             continue;
         }
 
+        const bool coarse = (same->approximate || same->atLeast);
         const bool better = (same->percent < 0 && device.percent >= 0) ||
-                            (same->approximate && !approximate && device.percent >= 0);
+                            (coarse && !atLeast && device.percent >= 0);
         if (better)
         {
             same->percent = device.percent;
             same->charging = device.charging != 0;
-            same->approximate = approximate;
+            same->approximate = false;
+            same->atLeast = atLeast;
         }
         else if (device.charging)
         {
@@ -851,9 +694,8 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         }
     }
 
-    // id 只按厂商 + 同厂商内序号，**不含 productId**：手柄在
-    // 3537:100A（Xbox 360 兼容）与 3537:1004（原生 XGIP）之间切换时，
-    // 编进 productId 会让列表里多出一条"GameSir 手柄"。
+    // id 只按厂商 + 同厂商内序号，**不含 productId**：同一台手柄会在几种
+    // USB 身份之间切换，编进 productId 会让列表里多出一条同名记录。
     std::map<uint16_t, int> vendorSequence;
     for (const auto& entry : merged)
     {
@@ -867,6 +709,7 @@ void ReadWindowsGamingInput(std::vector<DeviceReading>& out, bool gameSirExactSe
         reading.charging = entry.charging;
         reading.online = true;
         reading.approximate = entry.approximate;
+        reading.atLeast = entry.atLeast;
         out.push_back(std::move(reading));
     }
 }
@@ -1274,7 +1117,7 @@ struct XInputBatteryInformation
 
 // WGI 也拿不到电池报告时的最后兜底：XInput 只有四档
 // （空 / 低 / 中 / 满），因此标记为近似值。
-void ReadXInput(std::vector<DeviceReading>& out, bool gameSirSeen)
+void ReadXInput(std::vector<DeviceReading>& out)
 {
     HMODULE module = LoadLibraryW(L"xinput1_4.dll");
     if (!module)
@@ -1311,7 +1154,7 @@ void ReadXInput(std::vector<DeviceReading>& out, bool gameSirSeen)
 
         DeviceReading reading;
         reading.id = L"xinput:" + std::to_wstring(slot);
-        reading.name = gameSirSeen ? L"GameSir 手柄" : L"Xbox 无线手柄";
+        reading.name = L"Xbox 无线手柄";
         reading.percent = kLevelPercent[info.level];
         reading.charging = false;
         reading.online = true;
@@ -1365,7 +1208,6 @@ std::vector<DeviceReading> ReadAllDevices()
     std::vector<DeviceReading> devices;
     ReadLogitech(devices);
     ReadAtk(devices);
-    ReadGameSir(devices);
     ReadSteam(devices);
 
     const auto hasIdPrefix = [&devices](const wchar_t* prefix) {
@@ -1373,16 +1215,15 @@ std::vector<DeviceReading> ReadAllDevices()
             return device.id.rfind(prefix, 0) == 0;
         });
     };
-    const bool gameSirSeen = hasIdPrefix(L"gamesir:");
     const bool steamSeen = hasIdPrefix(L"steam:");
 
-    ReadWindowsGamingInput(devices, gameSirSeen, steamSeen);
+    ReadWindowsGamingInput(devices, steamSeen);
 
     // WGI 的百分比是精确值，有时就不再需要 XInput 的四档兜底；
     // WGI 不可用（旧系统 / 手柄不给电池报告）时仍保留 XInput。
     if (!hasIdPrefix(L"wgi:"))
     {
-        ReadXInput(devices, gameSirSeen);
+        ReadXInput(devices);
     }
     return devices;
 }
